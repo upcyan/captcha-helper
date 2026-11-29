@@ -1,4 +1,4 @@
-// 在 jsdom 中加载油猴脚本，接真实本地识别服务，验证「发现 → 识别 → 填入」整条链路。
+// jsdom 只验证 DOM 定位与配对逻辑；取图与推理需要真实 canvas，见 browser_e2e.mjs。
 import { readFileSync } from 'node:fs';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
@@ -48,11 +48,9 @@ function check(name, cond, detail) {
   const res = await withNode(dom, async (w) => {
     const found = w.__captchaAssist.findCaptchas(w.document);
     const fill = w.document.querySelector('input[name=captcha]');
-    const dataUrl = found.length ? await w.__captchaAssist.toDataUrl(found[0].media) : '';
-    return { found: found.map((f) => ({ score: f.score, input: f.input && f.input.name })), dataUrl, fill: !!fill };
+    return { found: found.map((f) => ({ score: f.score, input: f.input && f.input.name })), fill: !!fill };
   });
   check('用例1 能找到验证码图与输入框', res.found.length === 1 && res.found[0].input === 'captcha', JSON.stringify(res.found));
-  check('用例1 能取到图片 dataURL', res.dataUrl.startsWith('data:image/svg+xml'), res.dataUrl.slice(0, 40));
   dom.window.close();
 }
 
@@ -67,35 +65,6 @@ function check(name, cond, detail) {
     return found.map((f) => ({ score: f.score, input: f.input && f.input.name, src: (f.media.getAttribute('src') || '').slice(0, 20) }));
   });
   check('用例2 只命中验证码图，不错认 logo', res.length >= 1 && res[0].input === 'vcode', JSON.stringify(res));
-  dom.window.close();
-}
-
-// --- 用例 3：真实调用本地服务，检查识别结果与填入 ---
-{
-  const fx = JSON.parse(readFileSync(new URL('./fixtures/fixtures.json', import.meta.url), 'utf8'))[0];
-  const dom = makeDom(
-    '<form id="f"><input type="text" name="captcha" maxlength="4" id="cap-input">' +
-    '<img id="cap-img" width="120" height="40" src="' + fx.dataUrl + '"></form>'
-  );
-  const res = await withNode(dom, async (w) => {
-    const found = w.__captchaAssist.findCaptchas(w.document);
-    if (!found.length) return { err: 'not found' };
-    const dataUrl = await w.__captchaAssist.toDataUrl(found[0].media);
-    let text = null;
-    let error = null;
-    try {
-      const r = await fetch(ENDPOINT, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: dataUrl }),
-      });
-      const j = await r.json();
-      text = j.text;
-    } catch (e) { error = String(e); }
-    if (text) w.__captchaAssist.fillInput(found[0].input, w.__captchaAssist.cleanText(text).toUpperCase());
-    return { text, error, value: w.document.querySelector('#cap-input').value };
-  });
-  check('用例3 服务返回了图片里的文字', String(res.text).toUpperCase() === fx.truth, JSON.stringify(res));
-  check('用例3 识别结果写进了输入框', res.value === fx.truth, 'value=' + res.value);
   dom.window.close();
 }
 

@@ -89,6 +89,7 @@ node test/verify_userscript.mjs    # 脚本内 CTC 解码 == 基准
 
 # 真实 Chromium 端到端（需要 npx playwright install chromium）
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_e2e.mjs
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_csp.mjs   # 沙箱隔离与 CSP 降级
 
 # 识别准确率自测
 .venv/bin/python test/accuracy.py http://127.0.0.1:8848/ocr 20

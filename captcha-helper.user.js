@@ -198,17 +198,33 @@
     return bytes.buffer;
   }
 
-  function injectScript(code) {
-    return new Promise(function (resolve, reject) {
-      var s = document.createElement('script');
-      s.textContent = code;
-      s.onload = function () { resolve(); };
-      s.onerror = function () { reject(new Error('脚本注入失败')); };
-      (document.head || document.documentElement).appendChild(s);
-      s.remove();
-      resolve();
+  // ort 的打包形式是 var ort=(()=>{...})()，从不写 window.ort；
+  // 而油猴沙箱与页面是两个 JS 世界，window 甚至不是同一个对象。
+  // 所以不要指望全局变量，把模块包进函数、显式取回它的返回值。
+  var ortLib = null;
+
+  function loadOrt() {
+    if (ortLib) return Promise.resolve(ortLib);
+    if (!ortCode) return downloadAsset('ortJs', '推理运行时').then(function (buf) {
+      ortCode = new TextDecoder('utf-8').decode(buf);
+      return loadOrt();
     });
+    try {
+      var factory = new Function(ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
+      var lib = factory();
+      if (!lib || !lib.InferenceSession) throw new Error('返回对象缺少 InferenceSession');
+      ortLib = lib;
+      return Promise.resolve(ortLib);
+    } catch (e) {
+      var msg = String(e && e.message || e);
+      if (/Content Security Policy|unsafe-eval/i.test(msg)) {
+        throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
+      }
+      throw new Error('推理运行时加载失败：' + msg);
+    }
   }
+
+  var ortCode = null;
 
   // wasm 运行时的 .wasm 文件必须能被 ORT 取到，这里把下载好的字节注入成 blob URL。
   function wasmBlobUrl(buf, type) {
@@ -220,16 +236,7 @@
     if (cache.session) return cache.session;
     if (cache.ortLoading) return cache.ortLoading;
     cache.ortLoading = (async function () {
-      if (typeof window.ort === 'undefined') {
-        var jsBuf = await downloadAsset('ortJs', '推理运行时');
-        var code = new TextDecoder('utf-8').decode(jsBuf);
-        // 必须用 script 标签：间接 eval 会继承本脚本的严格模式，
-        // UMD 包检测不到 this/globalThis 就挂不上 window.ort。
-        await injectScript(code);
-        if (typeof window.ort === 'undefined') throw new Error('推理运行时未挂载到 window');
-      }
-      var ort = window.ort;
-      if (!ort) throw new Error('推理运行时加载失败');
+      var ort = ortLib || await loadOrt();
       // ORT 1.20 的 wasm 后端会先动态 import 一个 .mjs 胶水模块，再取 .wasm；
       // 两个文件都要用 blob URL 提供，缺一个就会报 "no available backend found"。
       var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
@@ -266,6 +273,7 @@
     var c = document.createElement('canvas');
     c.width = tw; c.height = th;
     var ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('canvas 不可用，无法预处理图片');
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, tw, th);
@@ -304,7 +312,7 @@
     var session = await getSession();
     var charset = await getCharset();
     var t = preprocessToTensor(canvasOrImg);
-    var ort = window.ort;
+    var ort = ortLib;
     var feeds = {};
     feeds[session.inputNames[0]] = new ort.Tensor('float32', t.data, t.shape);
     var res = await session.run(feeds);
@@ -491,6 +499,7 @@
     c.width = sz.w || 120;
     c.height = sz.h || 40;
     var ctx = c.getContext('2d');
+    if (!ctx) throw new Error('canvas 不可用，无法取图');
     ctx.drawImage(el, 0, 0, c.width, c.height);
     return c.toDataURL('image/png');
   }
@@ -795,10 +804,11 @@
       toDataUrl: toDataUrl,
       getSession: getSession,
       getCharset: getCharset,
+      loadOrt: loadOrt,
       cfg: cfg,
       logs: logs,
       ui: ui,
-      setOrt: function (o) { window.ort = o; }
+      setOrt: function (o) { ortLib = o; }
     };
   }
 
