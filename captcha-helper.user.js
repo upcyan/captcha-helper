@@ -1,15 +1,21 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      1.0.0
-// @description  自动发现页面上的图片验证码，调用本地 ddddocr 服务识别并填入输入框；支持自动提交、验证码刷新后自动重识别
+// @version      2.0.0
+// @description  自动发现页面验证码并在浏览器内完成识别与填写；不依赖任何服务器，偶尔可用本地服务作为备份
 // @author       local
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @grant        GM_addStyle
+// @connect      github.com
+// @connect      objects.githubusercontent.com
+// @connect      release-assets.githubusercontent.com
+// @connect      gcore.jsdelivr.net
+// @connect      fastly.jsdelivr.net
+// @connect      registry.npmmirror.com
+// @connect      gh-proxy.com
 // @connect      127.0.0.1
 // @connect      localhost
 // @run-at       document-idle
@@ -19,9 +25,32 @@
 (function () {
   'use strict';
 
-  var CFG_KEY = 'captcha_assist_cfg_v1';
+  var VERSION = '2.0.0';
+  var CFG_KEY = 'captcha_assist_cfg_v2';
+  var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
+
+  // 免安装：脚本只带逻辑，模型与 wasm 运行时首次使用时下载并缓存。
+  var ASSET_TAG = 'v1.0.0';
+  var REPO = 'upcyan/captcha-helper';
+  var ASSETS = {
+    ortJs: { name: 'ort.wasm.min.js', sha256: 'f095f43790d87198e41401e1170f5a1c1c9cf028610a9b179e3abe6f6be8dbef' },
+    ortWasm: { name: 'ort-wasm-simd-threaded.wasm', sha256: '704f51767fe3e11443aac6b5509c8654688e4cea3d988f96a069390b6eccbabc' },
+    ortMjs: { name: 'ort-wasm-simd-threaded.mjs', sha256: 'b58de73c7b47b86290578489c6b5b16ade5d237cd5f340f0776a219bb833bd04' },
+    model: { name: 'captcha-ocr-int8.onnx', sha256: 'b8f2ad9cbc1f2e3922a6cb9459e30824e7e2467f3fb4fd61420640e34ea0bf68' },
+    charset: { name: 'charset.json', sha256: '342d871c34fd467420cd39b58a4624b505da53114e77a69b43b48b8a3ee1b24d' }
+  };
+
+  // release 优先；jsdelivr/fastly 镜像与 gh-proxy 作为国内可达的备选。
+  var MIRRORS = [
+    'https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
+    'https://gcore.jsdelivr.net/gh/' + REPO + '@' + ASSET_TAG + '/assets/',
+    'https://fastly.jsdelivr.net/gh/' + REPO + '@' + ASSET_TAG + '/assets/',
+    'https://gh-proxy.com/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/'
+  ];
+
   var DEFAULTS = {
     enabled: true,
+    engine: 'local',          // local = 浏览器内推理；server = 自建识别服务
     endpoint: 'http://127.0.0.1:8848/ocr',
     autoSubmit: false,
     autoOnChange: true,
@@ -60,6 +89,231 @@
     if (logs.length > 40) logs.shift();
     try { console.log('[验证码助手] ' + line.msg); } catch (e) {}
     renderLog();
+  }
+  function progress(msg) { if (ui.status) ui.status.textContent = msg; }
+
+  // ---------- 资源下载与缓存 ----------
+
+  function fetchBinary(url, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      function done(fn, v) { if (!settled) { settled = true; fn(v); } }
+      var timer = setTimeout(function () { done(reject, new Error('下载超时')); }, timeoutMs || 120000);
+      try {
+        if (typeof GM_xmlhttpRequest === 'function') {
+          GM_xmlhttpRequest({
+            method: 'GET', url: url, responseType: 'arraybuffer', timeout: timeoutMs || 120000,
+            onload: function (r) {
+              clearTimeout(timer);
+              if (r.status >= 200 && r.status < 300 && r.response) done(resolve, r.response);
+              else done(reject, new Error('HTTP ' + r.status));
+            },
+            onerror: function () { clearTimeout(timer); done(reject, new Error('网络错误')); },
+            ontimeout: function () { clearTimeout(timer); done(reject, new Error('下载超时')); }
+          });
+          return;
+        }
+        fetch(url).then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.arrayBuffer();
+        }).then(function (b) { clearTimeout(timer); done(resolve, b); },
+                function (e) { clearTimeout(timer); done(reject, e); });
+      } catch (e) { clearTimeout(timer); done(reject, e); }
+    });
+  }
+
+  async function sha256Hex(buf) {
+    if (!(typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest)) return null;
+    try {
+      var d = await crypto.subtle.digest('SHA-256', buf);
+      return Array.prototype.map.call(new Uint8Array(d), function (b) {
+        return ('0' + b.toString(16)).slice(-2);
+      }).join('');
+    } catch (e) { return null; }
+  }
+
+  // 依次尝试各镜像，校验 SHA-256，全部失败才报错。
+  async function downloadAsset(key, label) {
+    var asset = ASSETS[key];
+    var lastErr = null;
+    for (var i = 0; i < MIRRORS.length; i++) {
+      var url = MIRRORS[i] + asset.name;
+      try {
+        progress('下载' + (label || asset.name) + '（' + (i + 1) + '/' + MIRRORS.length + '）…');
+        var buf = await fetchBinary(url, asset.name.endsWith('.wasm') ? 180000 : 240000);
+        var hex = await sha256Hex(buf);
+        if (hex && hex !== asset.sha256) { lastErr = new Error('校验失败'); continue; }
+        return buf;
+      } catch (e) { lastErr = e; }
+    }
+    throw new Error('资源下载失败：' + asset.name + '（' + (lastErr && lastErr.message) + '）');
+  }
+
+  var cache = { charset: null, session: null, ortLoading: null, modelBuf: null };
+
+  async function getCharset() {
+    if (cache.charset) return cache.charset;
+    var raw = gmGet(MODEL_CACHE_KEY + '_charset', '');
+    if (raw) {
+      try { cache.charset = JSON.parse(raw); return cache.charset; } catch (e) {}
+    }
+    var buf = await downloadAsset('charset', '字符集');
+    var text = new TextDecoder('utf-8').decode(buf);
+    cache.charset = JSON.parse(text);
+    gmSet(MODEL_CACHE_KEY + '_charset', text);
+    return cache.charset;
+  }
+
+  async function getModelBuffer() {
+    if (cache.modelBuf) return cache.modelBuf;
+    var b64 = gmGet(MODEL_CACHE_KEY + '_model', '');
+    if (b64) {
+      try {
+        cache.modelBuf = base64ToBuf(b64);
+        return cache.modelBuf;
+      } catch (e) {}
+    }
+    var buf = await downloadAsset('model', '识别模型（约 13MB，仅首次）');
+    cache.modelBuf = buf;
+    try { gmSet(MODEL_CACHE_KEY + '_model', bufToBase64(buf)); } catch (e) {}
+    return buf;
+  }
+
+  // 13MB 的模型用 apply 展开会爆栈，必须走 TextDecoder 或小块循环。
+  function bufToBase64(buf) {
+    var bytes = new Uint8Array(buf);
+    var chunk = 0x8000;
+    var parts = [];
+    for (var i = 0; i < bytes.length; i += chunk) {
+      var sub = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+      var s = '';
+      for (var j = 0; j < sub.length; j++) s += String.fromCharCode(sub[j]);
+      parts.push(s);
+    }
+    return btoa(parts.join(''));
+  }
+  function base64ToBuf(b64) {
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  function injectScript(code) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.textContent = code;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('脚本注入失败')); };
+      (document.head || document.documentElement).appendChild(s);
+      s.remove();
+      resolve();
+    });
+  }
+
+  // wasm 运行时的 .wasm 文件必须能被 ORT 取到，这里把下载好的字节注入成 blob URL。
+  function wasmBlobUrl(buf, type) {
+    var blob = new Blob([buf], { type: type || 'application/wasm' });
+    return URL.createObjectURL(blob);
+  }
+
+  async function getSession() {
+    if (cache.session) return cache.session;
+    if (cache.ortLoading) return cache.ortLoading;
+    cache.ortLoading = (async function () {
+      if (typeof window.ort === 'undefined') {
+        var jsBuf = await downloadAsset('ortJs', '推理运行时');
+        var code = new TextDecoder('utf-8').decode(jsBuf);
+        // 必须用 script 标签：间接 eval 会继承本脚本的严格模式，
+        // UMD 包检测不到 this/globalThis 就挂不上 window.ort。
+        await injectScript(code);
+        if (typeof window.ort === 'undefined') throw new Error('推理运行时未挂载到 window');
+      }
+      var ort = window.ort;
+      if (!ort) throw new Error('推理运行时加载失败');
+      try {
+        var wasmBuf = await downloadAsset('ortWasm', '运行时组件');
+        // ORT 1.20 的 wasm 后端会先动态 import 一个 .mjs 胶水模块，再取 .wasm；
+        // 两个文件都要用 blob URL 提供，缺一个就会报 "no available backend found"。
+        var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
+        ort.env.wasm.wasmPaths = {
+          mjs: wasmBlobUrl(mjsBuf, 'text/javascript'),
+          wasm: wasmBlobUrl(wasmBuf)
+        };
+      } catch (e) { log('运行时组件下载失败，尝试用默认路径：' + e.message, 'warn'); }
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.simd = true;
+      ort.env.logLevel = 'error';
+
+      var model = await getModelBuffer();
+      var session = await ort.InferenceSession.create(model, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all'
+      });
+      cache.session = session;
+      return session;
+    })();
+    try { return await cache.ortLoading; }
+    finally { cache.ortLoading = null; }
+  }
+
+  // ---------- 图像预处理与 CTC 解码 ----------
+
+  // 与 ddddocr 默认模型对齐：等比缩放到高 64，转灰度，归一化到 [0,1]，形状 [1,1,64,W]。
+  function preprocessToTensor(img) {
+    var th = 64;
+    var w = img.naturalWidth || img.width;
+    var h = img.naturalHeight || img.height;
+    if (!w || !h) throw new Error('图片尺寸无效');
+    var tw = Math.max(1, Math.round(w * (th / h)));
+    var c = document.createElement('canvas');
+    c.width = tw; c.height = th;
+    var ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, tw, th);
+    var px = ctx.getImageData(0, 0, tw, th).data;
+    var out = new Float32Array(tw * th);
+    for (var i = 0, p = 0; i < out.length; i++, p += 4) {
+      out[i] = (0.299 * px[p] + 0.587 * px[p + 1] + 0.114 * px[p + 2]) / 255;
+    }
+    return { data: out, shape: [1, 1, th, tw] };
+  }
+
+  // 输出实测是 [T,1,C]，时间维在前；先 argmax，再合并连续重复与 blank(0)。
+  function ctcDecode(data, dims, charset) {
+    var T = dims[0];
+    var C = dims[dims.length - 1];
+    var parts = [];
+    var prev = -1;
+    for (var t = 0; t < T; t++) {
+      var base = t * C;
+      var best = 0;
+      var bestV = -Infinity;
+      for (var c = 0; c < C; c++) {
+        var v = data[base + c];
+        if (v > bestV) { bestV = v; best = c; }
+      }
+      if (best !== 0 && best !== prev) {
+        var ch = charset[best];
+        if (ch) parts.push(ch);
+      }
+      prev = best;
+    }
+    return parts.join('');
+  }
+
+  async function recognizeLocally(canvasOrImg) {
+    var session = await getSession();
+    var charset = await getCharset();
+    var t = preprocessToTensor(canvasOrImg);
+    var ort = window.ort;
+    var feeds = {};
+    feeds[session.inputNames[0]] = new ort.Tensor('float32', t.data, t.shape);
+    var res = await session.run(feeds);
+    var key = Object.keys(res)[0];
+    var out = res[key];
+    return ctcDecode(out.data, out.dims, charset);
   }
 
   // ---------- 识别媒体（img / canvas） ----------
@@ -203,27 +457,24 @@
 
   function findCaptchas(root) {
     var out = [];
-    var scopes = [root || document];
-    for (var si = 0; si < scopes.length; si++) {
-      var nodes = scopes[si].querySelectorAll ? scopes[si].querySelectorAll('img, canvas') : [];
-      for (var i = 0; i < nodes.length; i++) {
-        var el = nodes[i];
-        if (isHidden(el)) continue;
-        var ms = mediaScore(el);
-        if (ms < 2) continue;
-        var hit = findInputFor(el);
-        var is = hit ? hit.score : -6;
-        var total = ms + is;
-        if (ms >= 5 && hit) total += 1;
-        if (total < 5) continue;
-        out.push({ media: el, input: hit ? hit.input : null, score: total });
-      }
+    var nodes = (root || document).querySelectorAll ? (root || document).querySelectorAll('img, canvas') : [];
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (isHidden(el)) continue;
+      var ms = mediaScore(el);
+      if (ms < 2) continue;
+      var hit = findInputFor(el);
+      var is = hit ? hit.score : -6;
+      var total = ms + is;
+      if (ms >= 5 && hit) total += 1;
+      if (total < 5) continue;
+      out.push({ media: el, input: hit ? hit.input : null, score: total });
     }
     out.sort(function (a, b) { return b.score - a.score; });
     return out;
   }
 
-  // ---------- 图像转 dataURL ----------
+  // ---------- 取图 ----------
 
   function guessMime(url) {
     var u = String(url).split('?')[0].toLowerCase();
@@ -233,67 +484,54 @@
     return 'image/png';
   }
 
-  function bufToBase64(buf) {
-    var bytes = new Uint8Array(buf);
-    var chunk = 0x8000;
-    var parts = [];
-    for (var i = 0; i < bytes.length; i += chunk) {
-      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
-    }
-    return btoa(parts.join(''));
-  }
-
-  function fetchBinary(url) {
-    return new Promise(function (resolve, reject) {
-      try {
-        if (typeof GM_xmlhttpRequest === 'function') {
-          GM_xmlhttpRequest({
-            method: 'GET', url: url, responseType: 'arraybuffer', timeout: 12000,
-            onload: function (r) {
-              if (r.status >= 200 && r.status < 300 && r.response) resolve(r.response);
-              else reject(new Error('HTTP ' + r.status));
-            },
-            onerror: function () { reject(new Error('网络错误')); },
-            ontimeout: function () { reject(new Error('超时')); }
-          });
-          return;
-        }
-        fetch(url, { credentials: 'include' }).then(function (r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          return r.arrayBuffer();
-        }).then(resolve, reject);
-      } catch (e) { reject(e); }
-    });
-  }
-
-  function canvasDataUrl(img) {
-    var sz = sizeOf(img);
-    var c = document.createElement('canvas');
-    c.width = sz.w || 120;
-    c.height = sz.h || 40;
-    var ctx = c.getContext('2d');
-    ctx.drawImage(img, 0, 0, c.width, c.height);
-    return c.toDataURL('image/png');
-  }
-
-  async function toDataUrl(el) {
+  function renderToDataUrl(el) {
     var tag = el.tagName.toLowerCase();
     if (tag === 'canvas') {
       try { return el.toDataURL('image/png'); } catch (e) {}
     }
-    var src = el.currentSrc || el.src || '';
-    if (src.indexOf('data:') === 0) return src;
-    if (src && el.complete !== false && (el.naturalWidth || 0) > 0) {
-      try { return canvasDataUrl(el); } catch (e) { /* 跨域污染，走下载 */ }
+    var sz = sizeOf(el);
+    var c = document.createElement('canvas');
+    c.width = sz.w || 120;
+    c.height = sz.h || 40;
+    var ctx = c.getContext('2d');
+    ctx.drawImage(el, 0, 0, c.width, c.height);
+    return c.toDataURL('image/png');
+  }
+
+  // 取一张能交给推理的 <img>：同源图直接画 canvas，跨域污染再退回下载。
+  async function toImageElement(el) {
+    if (el.tagName.toLowerCase() === 'canvas') {
+      var url = renderToDataUrl(el);
+      return await loadImage(url);
     }
+    var src = el.currentSrc || el.src || '';
+    if (el.complete !== false && (el.naturalWidth || 0) > 0) {
+      try {
+        renderToDataUrl(el);   // 探测是否被跨域污染
+        return el;
+      } catch (e) { /* 污染，走下载 */ }
+    }
+    if (src && src.indexOf('data:') === 0) return await loadImage(src);
     if (!src) throw new Error('取不到图片地址');
     var abs = src;
     try { abs = new URL(src, location.href).href; } catch (e) {}
-    var buf = await fetchBinary(abs);
-    return 'data:' + guessMime(abs) + ';base64,' + bufToBase64(buf);
+    var buf = await fetchBinary(abs, 12000);
+    var b64 = 'data:' + guessMime(abs) + ';base64,' + bufToBase64(buf);
+    return await loadImage(b64);
   }
 
-  // ---------- 调用识别服务 ----------
+  function loadImage(url) {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { reject(new Error('图片解码失败')); };
+      img.src = url;
+    });
+  }
+
+  function toDataUrl(el) { return renderToDataUrl(el); }
+
+  // ---------- 识别（本地推理 / 自建服务） ----------
 
   function postOcr(endpoint, dataUrl) {
     var body = JSON.stringify({ image: dataUrl });
@@ -313,17 +551,24 @@
         });
         return;
       }
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: body
-      }).then(function (r) { return r.json(); }).then(resolve, reject);
+      fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body })
+        .then(function (r) { return r.json(); }).then(resolve, reject);
     });
   }
 
   function cleanText(raw) {
     if (!raw) return '';
     return String(raw).replace(/\s+/g, '').replace(/[^0-9a-zA-Z\u4e00-\u9fa5]/g, '');
+  }
+
+  async function recognize(el) {
+    if (cfg.engine === 'server') {
+      var res = await postOcr(cfg.endpoint, renderToDataUrl(el));
+      if (res && res.check === false) throw new Error('服务端校验未通过');
+      return (res && (res.text || res.result)) || '';
+    }
+    var img = await toImageElement(el);
+    return await recognizeLocally(img);
   }
 
   // ---------- 写入输入框 ----------
@@ -357,14 +602,15 @@
     } catch (e) { return false; }
   }
 
-  // ---------- 调度：扫描 / 去重 / 重试 ----------
+  // ---------- 调度 ----------
 
   var state = new WeakMap();
 
   function sigOf(item) {
     var el = item.media;
     var src = el.currentSrc || el.src || '';
-    return src + '|' + sizeOf(el).w + 'x' + sizeOf(el).h;
+    var sz = sizeOf(el);
+    return src + '|' + sz.w + 'x' + sz.h;
   }
 
   async function processItem(item) {
@@ -379,22 +625,15 @@
     st.tries++;
     state.set(el, st);
     try {
-      var dataUrl = await toDataUrl(el);
-      var res = await postOcr(cfg.endpoint, dataUrl);
-      var text = cleanText(res.text || res.result || '');
+      var text = cleanText(await recognize(el));
       if (!text) throw new Error('识别结果为空');
-      // ddddocr 对字母默认输出小写，而验证码基本以大写呈现，默认统一转大写。
       if (cfg.uppercase) text = text.toUpperCase();
-      if (res.check === false) throw new Error('服务端校验未通过');
       if (text.length < cfg.minLen || text.length > cfg.maxLen) log('识别长度可疑：' + text, 'warn');
       st.done = true;
       st.lastText = text;
-      var filled = false;
-      if (input) filled = fillInput(input, text);
+      var filled = input ? fillInput(input, text) : false;
       log((filled ? '已填入：' : '识别结果（无输入框）：') + text);
-      if (filled && cfg.autoSubmit) {
-        setTimeout(function () { submitForm(input); }, 120);
-      }
+      if (filled && cfg.autoSubmit) setTimeout(function () { submitForm(input); }, 120);
     } catch (e) {
       log('识别失败：' + (e && e.message ? e.message : e), 'error');
     }
@@ -419,16 +658,13 @@
     timer = setTimeout(function () { timer = null; scan(); }, delay || 500);
   }
 
-  // ---------- 监听页面变化 ----------
-
   function observe() {
     if (!document.body || typeof MutationObserver === 'undefined') return;
     var mo = new MutationObserver(function (records) {
       if (!cfg.enabled || !cfg.autoOnChange) return;
       for (var i = 0; i < records.length; i++) {
         var r = records[i];
-        if (r.type === 'attributes') { scheduleScan(700); return; }
-        if (r.addedNodes && r.addedNodes.length) { scheduleScan(700); return; }
+        if (r.type === 'attributes' || (r.addedNodes && r.addedNodes.length)) { scheduleScan(700); return; }
       }
     });
     mo.observe(document.body, {
@@ -439,7 +675,7 @@
 
   // ---------- 面板 ----------
 
-  var ui = { root: null, body: null, log: null, pill: null };
+  var ui = { root: null, body: null, log: null, pill: null, status: null };
 
   function renderLog() {
     if (!ui.log) return;
@@ -460,17 +696,19 @@
       '#ca-root{position:fixed;right:16px;bottom:16px;z-index:2147483647;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1b1b1f}',
       '#ca-pill{background:#1b1b1f;color:#fff;padding:7px 12px;border-radius:16px;cursor:pointer;box-shadow:0 3px 12px rgba(0,0,0,.28);user-select:none}',
       '#ca-pill.ca-off{background:#8a8a92}',
-      '#ca-body{display:none;width:290px;margin-top:8px;background:#fff;border:1px solid #e3e3e8;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.18);padding:12px}',
+      '#ca-body{display:none;width:300px;margin-top:8px;background:#fff;border:1px solid #e3e3e8;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.18);padding:12px}',
       '#ca-body.ca-open{display:block}',
       '.ca-row{display:flex;align-items:center;justify-content:space-between;margin:6px 0;gap:8px}',
       '.ca-row label{color:#444;white-space:nowrap}',
       '.ca-row input[type=text]{flex:1;min-width:0;border:1px solid #d7d7dd;border-radius:6px;padding:4px 6px;font-size:12px}',
+      '.ca-row select{flex:1;border:1px solid #d7d7dd;border-radius:6px;padding:3px 5px;font-size:12px}',
       '.ca-btn{border:1px solid #d7d7dd;background:#f7f7f9;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px}',
       '.ca-btn:hover{background:#eeeef2}',
       '#ca-log{margin-top:8px;max-height:130px;overflow:auto;background:#fafafc;border:1px solid #eeeef2;border-radius:6px;padding:6px;font-size:11px;line-height:1.6}',
       '.ca-line{white-space:pre-wrap;word-break:break-all;color:#555}',
       '.ca-error{color:#c0392b}.ca-warn{color:#b7791f}',
-      '#ca-title{font-weight:600;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}'
+      '#ca-title{font-weight:600;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px}',
+      '#ca-status{color:#888;font-size:11px;margin-top:4px;min-height:16px}'
     ].join('\n');
     document.head.appendChild(style);
 
@@ -484,8 +722,13 @@
       '    <label><input type="checkbox" id="ca-autosubmit"> 自动提交</label></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-autochange"> 刷新后识别</label>',
       '    <label><input type="checkbox" id="ca-uppercase"> 转大写</label></div>',
-      '  <div class="ca-row"><label>服务地址</label><input type="text" id="ca-endpoint"></div>',
+      '  <div class="ca-row"><label>识别方式</label><select id="ca-engine">',
+      '    <option value="local">浏览器内（免服务）</option>',
+      '    <option value="server">自建服务</option>',
+      '  </select></div>',
+      '  <div class="ca-row" id="ca-endpoint-row"><label>服务地址</label><input type="text" id="ca-endpoint"></div>',
       '  <div class="ca-row"><span>识别一次</span><span class="ca-btn" id="ca-scan">立即识别</span></div>',
+      '  <div id="ca-status"></div>',
       '  <div id="ca-log"></div>',
       '</div>'
     ].join('');
@@ -495,13 +738,16 @@
     ui.pill = root.querySelector('#ca-pill');
     ui.body = root.querySelector('#ca-body');
     ui.log = root.querySelector('#ca-log');
+    ui.status = root.querySelector('#ca-status');
 
     var $ = function (id) { return root.querySelector('#' + id); };
     $('ca-enabled').checked = cfg.enabled;
     $('ca-autosubmit').checked = cfg.autoSubmit;
     $('ca-autochange').checked = cfg.autoOnChange;
     $('ca-uppercase').checked = cfg.uppercase;
+    $('ca-engine').value = cfg.engine;
     $('ca-endpoint').value = cfg.endpoint;
+    $('ca-endpoint-row').style.display = cfg.engine === 'server' ? '' : 'none';
     ui.pill.className = cfg.enabled ? '' : 'ca-off';
 
     ui.pill.addEventListener('click', function () { ui.body.classList.toggle('ca-open'); });
@@ -514,9 +760,12 @@
     $('ca-autosubmit').addEventListener('change', function (e) { cfg.autoSubmit = e.target.checked; saveCfg(); });
     $('ca-autochange').addEventListener('change', function (e) { cfg.autoOnChange = e.target.checked; saveCfg(); });
     $('ca-uppercase').addEventListener('change', function (e) { cfg.uppercase = e.target.checked; saveCfg(); });
+    $('ca-engine').addEventListener('change', function (e) {
+      cfg.engine = e.target.value; saveCfg();
+      $('ca-endpoint-row').style.display = cfg.engine === 'server' ? '' : 'none';
+    });
     $('ca-endpoint').addEventListener('change', function (e) { cfg.endpoint = e.target.value.trim(); saveCfg(); });
     $('ca-scan').addEventListener('click', function () {
-      Array.prototype.forEach.call(document.querySelectorAll('*'), function () {}); // no-op
       scan().then(function (n) { if (!n) log('没找到验证码', 'warn'); });
     });
     renderLog();
@@ -528,7 +777,9 @@
     if (typeof window.__CAPTCHA_ASSIST_NO_UI__ === 'undefined') buildUI();
     if (typeof GM_registerMenuCommand === 'function') {
       GM_registerMenuCommand('立即识别验证码', function () { scan(); });
-      GM_registerMenuCommand('启用/停用', function () { cfg.enabled = !cfg.enabled; saveCfg(); if (ui.body) ui.body.classList.toggle('ca-open'); });
+      GM_registerMenuCommand('预下载识别模型', function () {
+        getSession().then(function () { log('模型已就绪并缓存'); }, function (e) { log('模型下载失败：' + e.message, 'error'); });
+      });
     }
     observe();
     if (cfg.enabled) scheduleScan(800);
@@ -540,18 +791,23 @@
       scan: scan,
       fillInput: fillInput,
       cleanText: cleanText,
+      recognize: recognize,
+      recognizeLocally: recognizeLocally,
+      ctcDecode: ctcDecode,
+      preprocessToTensor: preprocessToTensor,
       toDataUrl: toDataUrl,
+      getSession: getSession,
+      getCharset: getCharset,
       cfg: cfg,
-      logs: logs
+      logs: logs,
+      ui: ui,
+      setOrt: function (o) { window.ort = o; }
     };
   }
 
   if (typeof document !== 'undefined') {
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', boot);
-    } else {
-      boot();
-    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+    else boot();
     window.addEventListener('load', function () { if (cfg.enabled) scheduleScan(400); });
   }
 })();

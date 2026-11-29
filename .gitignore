@@ -11,6 +11,13 @@ __pycache__/
 ocr.log
 *.log
 
+# 大体积推理资源走 GitHub Release，不进仓库历史
+assets/*.onnx
+assets/*.wasm
+
+.pw-browsers/
+test/ortweb_input.json
+
 # 系统与编辑器
 .DS_Store
 Thumbs.db

@@ -1,0 +1,38 @@
+{
+  "tag": "v1.0.0",
+  "note": "验证码识别资源包。脚本首次使用时自动下载并按 SHA-256 校验；缓存后离线可用。",
+  "files": [
+    {
+      "name": "captcha-ocr-int8.onnx",
+      "bytes": 13606051,
+      "gzipBytes": 6815744,
+      "sha256": "b8f2ad9cbc1f2e3922a6cb9459e30824e7e2467f3fb4fd61420640e34ea0bf68",
+      "purpose": "ddddocr int8 分类模型（MIT 许可，来自 sml2h3/ddddocr）"
+    },
+    {
+      "name": "ort-wasm-simd-threaded.wasm",
+      "bytes": 11241642,
+      "gzipBytes": 2936012,
+      "sha256": "704f51767fe3e11443aac6b5509c8654688e4cea3d988f96a069390b6eccbabc",
+      "purpose": "onnxruntime-web 1.20.0 wasm 后端"
+    },
+    {
+      "name": "ort-wasm-simd-threaded.mjs",
+      "bytes": 25000,
+      "sha256": "b58de73c7b47b86290578489c6b5b16ade5d237cd5f340f0776a219bb833bd04",
+      "purpose": "wasm 后端胶水模块，ORT 1.20 必需"
+    },
+    {
+      "name": "ort.wasm.min.js",
+      "bytes": 49026,
+      "sha256": "f095f43790d87198e41401e1170f5a1c1c9cf028610a9b179e3abe6f6be8dbef",
+      "purpose": "onnxruntime-web UMD 入口"
+    },
+    {
+      "name": "charset.json",
+      "bytes": 57249,
+      "sha256": "342d871c34fd467420cd39b58a4624b505da53114e77a69b43b48b8a3ee1b24d",
+      "purpose": "8210 字符集，CTC 解码用"
+    }
+  ]
+}
