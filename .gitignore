@@ -1,0 +1,18 @@
+# 虚拟环境与依赖
+.venv/
+node_modules/
+.npm-cache/
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 运行日志
+ocr.log
+*.log
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

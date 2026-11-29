@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>验证码助手 · 演示页</title>
+<style>
+  body{font:15px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f5f6f8;margin:0;padding:40px}
+  .wrap{max-width:420px;margin:0 auto;background:#fff;border-radius:12px;padding:28px;box-shadow:0 6px 24px rgba(0,0,0,.07)}
+  h1{font-size:18px;margin:0 0 18px}
+  .field{margin:14px 0}
+  label{display:block;color:#555;margin-bottom:6px;font-size:13px}
+  input[type=text]{width:100%;box-sizing:border-box;padding:9px 11px;border:1px solid #dcdfe6;border-radius:8px;font-size:14px}
+  .cap-row{display:flex;gap:10px;align-items:center}
+  .cap-row input{flex:1}
+  canvas{border:1px solid #dcdfe6;border-radius:8px;cursor:pointer;background:#fafafa}
+  button{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;background:#1b1b1f;color:#fff;font-size:15px;cursor:pointer}
+  .tip{color:#888;font-size:12px;margin-top:16px;line-height:1.8}
+  #result{margin-top:14px;font-size:14px;color:#2e7d32}
+  #result.err{color:#c0392b}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>验证码助手 · 演示页</h1>
+  <form id="f">
+    <div class="field">
+      <label>用户名</label>
+      <input type="text" name="username" placeholder="随便填">
+    </div>
+    <div class="field">
+      <label>验证码（点图刷新）</label>
+      <div class="cap-row">
+        <input type="text" name="captcha" maxlength="4" placeholder="4 位字符" autocomplete="off">
+        <canvas id="cap" width="120" height="40" title="点击刷新"></canvas>
+      </div>
+    </div>
+    <button type="submit">提交</button>
+    <div id="result"></div>
+  </form>
+  <div class="tip">
+    油猴脚本会自动识别左侧 canvas 中的验证码并填入输入框。<br>
+    右下角"验证码助手"面板可切换启用、自动提交，以及查看识别日志。
+  </div>
+</div>
+<script>
+  var ANSWER = '';
+  function draw() {
+    var c = document.getElementById('cap');
+    var ctx = c.getContext('2d');
+    var chars = 'ABCDEFGHJKLMNPQRSTUVWXY3456789';
+    ANSWER = '';
+    ctx.fillStyle = '#fafafa';
+    ctx.fillRect(0, 0, c.width, c.height);
+    for (var i = 0; i < 4; i++) {
+      var ch = chars[Math.floor(Math.random() * chars.length)];
+      ANSWER += ch;
+      ctx.save();
+      ctx.translate(20 + i * 24, 30);
+      ctx.rotate((Math.random() - 0.5) * 0.4);
+      ctx.font = 'bold 26px monospace';
+      ctx.fillStyle = 'rgb(' + (30 + Math.random() * 90 | 0) + ',' + (30 + Math.random() * 90 | 0) + ',' + (30 + Math.random() * 90 | 0) + ')';
+      ctx.fillText(ch, 0, 0);
+      ctx.restore();
+    }
+    for (var j = 0; j < 3; j++) {
+      ctx.strokeStyle = 'rgba(120,120,140,.5)';
+      ctx.beginPath();
+      ctx.moveTo(Math.random() * 120, Math.random() * 40);
+      ctx.lineTo(Math.random() * 120, Math.random() * 40);
+      ctx.stroke();
+    }
+  }
+  document.getElementById('cap').addEventListener('click', function () {
+    draw();
+    document.querySelector('input[name=captcha]').value = '';
+  });
+  document.getElementById('f').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var el = document.getElementById('result');
+    var typed = document.querySelector('input[name=captcha]').value.trim().toUpperCase();
+    if (typed && typed === ANSWER) {
+      el.className = '';
+      el.textContent = '验证通过（识别正确）';
+    } else {
+      el.className = 'err';
+      el.textContent = '验证失败：识别结果 ' + typed + '，正确答案 ' + ANSWER;
+    }
+    draw();
+    document.querySelector('input[name=captcha]').value = '';
+  });
+  draw();
+</script>
+</body>
+</html>
