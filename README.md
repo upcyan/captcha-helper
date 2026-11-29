@@ -79,6 +79,9 @@ python3 -m venv .venv
 ## 六、验证
 
 ```bash
+# 真实下载 + 识别全流程（不预置资源，从 GitHub 取）
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_live.mjs
+
 # 资源与模型一致性（需要先 npm i onnxruntime-web pngjs）
 node test/verify_ortweb.mjs        # ORT-Web 推理 == Python 基准
 node test/verify_preprocess.mjs    # JS 预处理 == Python LANCZOS
@@ -94,7 +97,7 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_e2e.mjs
 实测结果：
 
 - 真实 Chromium 6/6 通过：自动定位、隐藏元素排除、浏览器内推理、结果填入、会话复用、canvas 识别。
-- 首次识别约 2.5 秒（含模型加载），之后每次约 0.34 秒。
+- 首次识别：资源已在本地缓存时约 2.5 秒（含模型加载）；需要从网络下载资源时实测 32 秒。之后每次约 0.34 秒。
 - 识别准确率在自带的「4 位字母数字 + 旋转 + 干扰线」样本上 95%–100% 浮动。
 
 准确率这组数字只说明模型在这类画风上够用，不代表所有站点——真实站点的字体、扭曲、粘连差别很大。
@@ -105,9 +108,11 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_e2e.mjs
 
 脚本按以下顺序尝试下载源，全部失败才报错，每个文件都用 SHA-256 校验：
 
-1. GitHub Release
-2. jsdelivr（gcore / fastly 两个节点）
-3. gh-proxy.com 代理
+1. gh-proxy.com 代理
+2. ghproxy.net 代理
+3. GitHub 直连
+
+实测：直连在国内经常 45 秒超时，两个代理分别约 2 秒和 8 秒完成，所以代理排前面。
 
 ## 八、局限与注意
 

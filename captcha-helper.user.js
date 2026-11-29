@@ -40,12 +40,11 @@
     charset: { name: 'charset.json', sha256: '342d871c34fd467420cd39b58a4624b505da53114e77a69b43b48b8a3ee1b24d' }
   };
 
-  // release 优先；jsdelivr/fastly 镜像与 gh-proxy 作为国内可达的备选。
+  // 实测 GitHub 直连在国内常常超时，代理反而更快，所以代理排前面。
   var MIRRORS = [
-    'https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
-    'https://gcore.jsdelivr.net/gh/' + REPO + '@' + ASSET_TAG + '/assets/',
-    'https://fastly.jsdelivr.net/gh/' + REPO + '@' + ASSET_TAG + '/assets/',
-    'https://gh-proxy.com/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/'
+    'https://gh-proxy.com/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
+    'https://ghproxy.net/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
+    'https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/'
   ];
 
   var DEFAULTS = {
@@ -231,16 +230,14 @@
       }
       var ort = window.ort;
       if (!ort) throw new Error('推理运行时加载失败');
-      try {
-        var wasmBuf = await downloadAsset('ortWasm', '运行时组件');
-        // ORT 1.20 的 wasm 后端会先动态 import 一个 .mjs 胶水模块，再取 .wasm；
-        // 两个文件都要用 blob URL 提供，缺一个就会报 "no available backend found"。
-        var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
-        ort.env.wasm.wasmPaths = {
-          mjs: wasmBlobUrl(mjsBuf, 'text/javascript'),
-          wasm: wasmBlobUrl(wasmBuf)
-        };
-      } catch (e) { log('运行时组件下载失败，尝试用默认路径：' + e.message, 'warn'); }
+      // ORT 1.20 的 wasm 后端会先动态 import 一个 .mjs 胶水模块，再取 .wasm；
+      // 两个文件都要用 blob URL 提供，缺一个就会报 "no available backend found"。
+      var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
+      var wasmBuf = await downloadAsset('ortWasm', '运行时组件');
+      ort.env.wasm.wasmPaths = {
+        mjs: wasmBlobUrl(mjsBuf, 'text/javascript'),
+        wasm: wasmBlobUrl(wasmBuf)
+      };
       ort.env.wasm.numThreads = 1;
       ort.env.wasm.simd = true;
       ort.env.logLevel = 'error';
