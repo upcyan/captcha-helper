@@ -1,10 +1,18 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.0.0
-// @description  自动发现页面验证码并在浏览器内完成识别与填写；不依赖任何服务器，偶尔可用本地服务作为备份
+// @version      2.1.0
+// @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
-// @match        *://*/*
+//
+// ── 匹配规则：默认停用，需要自己加 ──────────────────────────────
+// 本脚本不在任何页面默认运行。把下面某一行改成「// @match 你的地址」即可启用，
+// 只写域名会匹配该站全部路径。改完保存，刷新目标页面。
+//
+// // @match        *://*/*                    ← 全站启用（不推荐，脚本会注入每个页面）
+// // @match        https://example.com/*      ← 只启用某个站点
+// // @match        http://192.168.1.10/*      ← 内网工具
+// ────────────────────────────────────────────────────────────
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -54,6 +62,7 @@
     autoSubmit: false,
     autoOnChange: true,
     uppercase: true,
+    hidePill: false,
     minLen: 3,
     maxLen: 10
   };
@@ -683,6 +692,12 @@
 
   var ui = { root: null, body: null, log: null, pill: null, status: null };
 
+  // 隐藏时保留 DOM 与识别能力，只是不显示，随时可从油猴菜单恢复。
+  function applyPillVisibility() {
+    if (!ui.root) return;
+    ui.root.style.display = cfg.hidePill ? 'none' : '';
+  }
+
   function renderLog() {
     if (!ui.log) return;
     ui.log.innerHTML = '';
@@ -728,6 +743,8 @@
       '    <label><input type="checkbox" id="ca-autosubmit"> 自动提交</label></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-autochange"> 刷新后识别</label>',
       '    <label><input type="checkbox" id="ca-uppercase"> 转大写</label></div>',
+      '  <div class="ca-row"><label><input type="checkbox" id="ca-hidepill"> 隐藏悬浮条</label>',
+      '    <span id="ca-hint" style="color:#999;font-size:11px">用油猴菜单恢复</span></div>',
       '  <div class="ca-row"><label>识别方式</label><select id="ca-engine">',
       '    <option value="local">浏览器内（免服务）</option>',
       '    <option value="server">自建服务</option>',
@@ -751,6 +768,7 @@
     $('ca-autosubmit').checked = cfg.autoSubmit;
     $('ca-autochange').checked = cfg.autoOnChange;
     $('ca-uppercase').checked = cfg.uppercase;
+    $('ca-hidepill').checked = cfg.hidePill;
     $('ca-engine').value = cfg.engine;
     $('ca-endpoint').value = cfg.endpoint;
     $('ca-endpoint-row').style.display = cfg.engine === 'server' ? '' : 'none';
@@ -766,6 +784,11 @@
     $('ca-autosubmit').addEventListener('change', function (e) { cfg.autoSubmit = e.target.checked; saveCfg(); });
     $('ca-autochange').addEventListener('change', function (e) { cfg.autoOnChange = e.target.checked; saveCfg(); });
     $('ca-uppercase').addEventListener('change', function (e) { cfg.uppercase = e.target.checked; saveCfg(); });
+    $('ca-hidepill').addEventListener('change', function (e) {
+      cfg.hidePill = e.target.checked; saveCfg();
+      applyPillVisibility();
+      if (cfg.hidePill) log('悬浮条已隐藏，可通过油猴菜单「显示/隐藏悬浮条」恢复');
+    });
     $('ca-engine').addEventListener('change', function (e) {
       cfg.engine = e.target.value; saveCfg();
       $('ca-endpoint-row').style.display = cfg.engine === 'server' ? '' : 'none';
@@ -774,6 +797,7 @@
     $('ca-scan').addEventListener('click', function () {
       scan().then(function (n) { if (!n) log('没找到验证码', 'warn'); });
     });
+    applyPillVisibility();
     renderLog();
   }
 
@@ -782,6 +806,9 @@
   function boot() {
     if (typeof window.__CAPTCHA_ASSIST_NO_UI__ === 'undefined') buildUI();
     if (typeof GM_registerMenuCommand === 'function') {
+      GM_registerMenuCommand('显示/隐藏悬浮条', function () {
+        cfg.hidePill = !cfg.hidePill; saveCfg(); applyPillVisibility();
+      });
       GM_registerMenuCommand('立即识别验证码', function () { scan(); });
       GM_registerMenuCommand('预下载识别模型', function () {
         getSession().then(function () { log('模型已就绪并缓存'); }, function (e) { log('模型下载失败：' + e.message, 'error'); });
