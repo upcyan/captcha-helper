@@ -37,6 +37,20 @@
 
 改完保存并刷新目标页面。要启用多个站点，就写多行 `@match`，全部取消注释即可。
 
+### 关于「点击更新没反应」
+
+脚本头部带 `@updateURL`，但指向的是 GitHub 代理地址：
+
+```
+https://gh-proxy.com/https://raw.githubusercontent.com/upcyan/captcha-helper/main/captcha-helper.user.js
+```
+
+GitHub raw 与 jsdelivr 在国内经常连不上（实测 jsdelivr 全线 000），所以用代理。如果点更新还是没反应，说明代理也不通，直接重新下载脚本覆盖安装即可——**更新只是省事，不是必须**。
+
+用 `./check-update.sh` 可以检查链路是否可用。
+
+> 脚本管理器（ScriptCat / Tampermonkey / Violentmonkey）只有在**安装时带来的 `@updateURL`** 存在时才会自动检查更新。你现在装的版本如果早于这次修复，头部没有这个字段，所以点更新不会有反应——重新安装一次即可。
+
 首次识别时脚本会自动下载推理资源（约 9.4MB，gzip 后），进度显示在面板里。下载后缓存在油猴存储中，后续不再联网。
 
 脚本已声明 `@connect` 域名白名单，Tampermonkey 首次跨域请求会弹授权，选「总是允许」。
@@ -108,6 +122,9 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_e2e.mjs
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_csp.mjs   # 沙箱隔离与 CSP 降级
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pill_visibility.mjs  # 悬浮条显隐与 @match 停用
 
+# 更新链路自检
+./check-update.sh
+
 # 识别准确率自测
 .venv/bin/python test/accuracy.py http://127.0.0.1:8848/ocr 20
 ```
@@ -141,6 +158,8 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pill_visibility.mjs  # 悬浮�
 - 脚本不持久化识别出的文本，日志只在内存里留最近 40 条。
 
 ## 九、常见问题
+
+**点击更新没反应**：当前安装的版本头部没有 `@updateURL`（这次才加上），重新下载覆盖安装一次，之后才能自动更新。代理不通时也更新不了，手动覆盖即可。
 
 **面板不出现**：最常见的原因是没改 `@match`——脚本默认不在任何页面运行。其次检查油猴里脚本是否启用、页面是否被浏览器限制注入（扩展商店页、about: 页面）、以及是否误勾了「隐藏悬浮条」（从油猴菜单恢复）。
 

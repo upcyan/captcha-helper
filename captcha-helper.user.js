@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.1.0
+// @version      2.1.1
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -28,6 +28,12 @@
 // @connect      localhost
 // @run-at       document-idle
 // @noframes     false
+//
+// ── 更新检查 ──────────────────────────────────────────────
+// GitHub 的 raw 与 jsdelivr 在国内经常连不上，这里用可达的代理地址。
+// 拉不到更新很正常，直接重新下载脚本覆盖安装即可。
+// @updateURL    https://gh-proxy.com/https://raw.githubusercontent.com/upcyan/captcha-helper/main/captcha-helper.user.js
+// @downloadURL  https://gh-proxy.com/https://raw.githubusercontent.com/upcyan/captcha-helper/main/captcha-helper.user.js
 // ==/UserScript==
 
 (function () {
