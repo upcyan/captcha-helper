@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.2.0
+// @version      2.3.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.2.0';
+  var VERSION = '2.3.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -252,31 +252,71 @@
     return URL.createObjectURL(blob);
   }
 
+  // 依次试多组加载配置，把每一步的真实错误都记下来——
+  // 不同油猴环境对 blob / 动态 import / 多线程的支持差别很大，靠单一路径必翻车。
+  async function createSessionWith(ort, strategy) {
+    var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
+    var wasmBuf = await downloadAsset('ortWasm', '运行时组件');
+    var mjsLocal = toLocalBuffer(mjsBuf);
+    var wasmLocal = toLocalBuffer(wasmBuf);
+
+    if (strategy === 'blob') {
+      ort.env.wasm.wasmPaths = {
+        mjs: wasmBlobUrl(mjsLocal, 'text/javascript'),
+        wasm: wasmBlobUrl(wasmLocal)
+      };
+    } else if (strategy === 'dataurl') {
+      // blob 被 CSP 挡时，用 data: URL 绕过
+      ort.env.wasm.wasmPaths = {
+        mjs: 'data:text/javascript;base64,' + bufToBase64(mjsLocal),
+        wasm: 'data:application/wasm;base64,' + bufToBase64(wasmLocal)
+      };
+    } else if (strategy === 'mirror') {
+      // 直接指向镜像上的原始文件，让 ORT 自己下载
+      ort.env.wasm.wasmPaths = mirrorsForWasm();
+    } else if (strategy === 'binary') {
+      ort.env.wasm.wasmBinary = wasmLocal;
+      ort.env.wasm.wasmPaths = { mjs: wasmBlobUrl(mjsLocal, 'text/javascript') };
+    }
+    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.simd = true;
+    ort.env.logLevel = 'error';
+
+    var model = toLocalBuffer(await getModelBuffer());
+    return await ort.InferenceSession.create(model, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all'
+    });
+  }
+
+  function mirrorsForWasm() {
+    var base = MIRRORS[0];
+    return {
+      mjs: base + ASSETS.ortMjs.name,
+      wasm: base + ASSETS.ortWasm.name
+    };
+  }
+
   async function getSession() {
     if (cache.session) return cache.session;
     if (cache.ortLoading) return cache.ortLoading;
     cache.ortLoading = (async function () {
       var ort = ortLib || await loadOrt();
-      // ORT 1.20 的 wasm 后端会先动态 import 一个 .mjs 胶水模块，再取 .wasm；
-      // 两个文件都要用 blob URL 提供，缺一个就会报 "no available backend found"。
-      var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
-      var wasmBuf = await downloadAsset('ortWasm', '运行时组件');
-      ort.env.wasm.wasmPaths = {
-        mjs: wasmBlobUrl(toLocalBuffer(mjsBuf), 'text/javascript'),
-        wasm: wasmBlobUrl(toLocalBuffer(wasmBuf))
-      };
-      ort.env.wasm.numThreads = 1;
-      ort.env.wasm.simd = true;
-      ort.env.logLevel = 'error';
-
-      // 跨 realm 的缓冲区 ORT 不认，必须在当前上下文重建
-      var model = toLocalBuffer(await getModelBuffer());
-      var session = await ort.InferenceSession.create(model, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all'
-      });
-      cache.session = session;
-      return session;
+      var strategies = ['blob', 'binary', 'dataurl', 'mirror'];
+      var failures = [];
+      for (var i = 0; i < strategies.length; i++) {
+        try {
+          var s = await createSessionWith(ort, strategies[i]);
+          if (i > 0) log('运行时加载成功（方式：' + strategies[i] + '）');
+          cache.session = s;
+          return s;
+        } catch (e) {
+          var msg = String(e && e.message || e);
+          failures.push(strategies[i] + ': ' + msg.slice(0, 80));
+          log('加载方式 ' + strategies[i] + ' 失败：' + msg.slice(0, 60), 'warn');
+        }
+      }
+      throw new Error('所有加载方式都失败 —— ' + failures.join(' ｜ '));
     })();
     try { return await cache.ortLoading; }
     finally { cache.ortLoading = null; }
@@ -766,6 +806,7 @@
       '  </select></div>',
       '  <div class="ca-row" id="ca-endpoint-row"><label>服务地址</label><input type="text" id="ca-endpoint"></div>',
       '  <div class="ca-row"><span>识别一次</span><span class="ca-btn" id="ca-scan">立即识别</span></div>',
+      '  <div class="ca-row"><span>环境自检</span><span class="ca-btn" id="ca-diag">运行诊断</span></div>',
       '  <div id="ca-status"></div>',
       '  <div id="ca-log"></div>',
       '</div>'
@@ -812,8 +853,52 @@
     $('ca-scan').addEventListener('click', function () {
       scan().then(function (n) { if (!n) log('没找到验证码', 'warn'); });
     });
+    $('ca-diag').addEventListener('click', function () { runDiagnostics(); });
     applyPillVisibility();
     renderLog();
+  }
+
+  // ---------- 环境自检 ----------
+
+  // 出错时用户只需要看日志，不用开控制台找堆栈。
+  async function runDiagnostics() {
+    log('===== 开始自检 v' + VERSION + ' =====');
+    log('页面：' + location.host + '  UA：' + (navigator.userAgent.match(/Chrome\/[\d.]+/) || ['?'])[0]);
+
+    // 关键 API 是否可用
+    var caps = [];
+    caps.push('fetch=' + (typeof fetch));
+    caps.push('crypto.subtle=' + (!!(typeof crypto !== 'undefined' && crypto.subtle)));
+    caps.push('Blob=' + (typeof Blob));
+    caps.push('Worker=' + (typeof Worker));
+    caps.push('crossOriginIsolated=' + (typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : '?'));
+    log('能力：' + caps.join(' '));
+
+    try {
+      var ort = await loadOrt();
+      log('运行时模块加载成功，版本 ' + ((ort.env && ort.env.versions && ort.env.versions.web) || '?'));
+    } catch (e) {
+      log('运行时模块加载失败：' + e.message, 'error');
+      log('===== 自检结束 =====');
+      return;
+    }
+
+    // 逐个策略试，把真实错误暴露出来
+    var ortRef = ortLib;
+    var strategies = ['blob', 'binary', 'dataurl', 'mirror'];
+    for (var i = 0; i < strategies.length; i++) {
+      var s = strategies[i];
+      try {
+        progress('自检：' + s);
+        var sess = await createSessionWith(ortRef, s);
+        log('策略 ' + s + ' 可用（输入 ' + sess.inputNames.join(',') + '）');
+        if (!cache.session) cache.session = sess;
+      } catch (e) {
+        log('策略 ' + s + ' 不可用：' + String(e && e.message || e).slice(0, 120), 'warn');
+      }
+    }
+    progress('');
+    log('===== 自检结束，把以上日志发我即可定位 =====');
   }
 
   // ---------- 启动 ----------
@@ -847,6 +932,7 @@
       getSession: getSession,
       getCharset: getCharset,
       loadOrt: loadOrt,
+      runDiagnostics: runDiagnostics,
       cfg: cfg,
       logs: logs,
       ui: ui,
