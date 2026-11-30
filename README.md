@@ -205,6 +205,8 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检
 
 2.7.0 又补了同类问题：有些沙箱还会遮蔽 `BigInt` 等全局构造器，onnxruntime 用它做 int64 转换，缺失时报 `Cannot convert undefined to a BigInt`。现在会把探测到的全局构造器按形参注入求值过程，缺哪个补哪个。自检日志里会写 `全局构造器：齐全/缺失 xxx`。
 
+**报「无法校验下载内容（crypto.subtle 不可用）」**：HTTP 页面下浏览器不提供 WebCrypto。2.9.0 内置了纯 JS SHA-256，校验不再依赖 crypto.subtle，非安全上下文也能完成识别（校验语义不变：哈希不匹配照样拒绝）。若升级后仍报此错，说明装的还是旧版。
+
 **点击更新没反应**：当前安装的版本头部没有 `@updateURL`（这次才加上），重新下载覆盖安装一次，之后才能自动更新。
 
 > 更新源只指向 GitHub 直连。之前曾用第三方代理做自动更新源——自动更新的代码会被管理器无条件执行，经代理分发等于信任一个可篡改内容的中间方，2.8.0 起移除。

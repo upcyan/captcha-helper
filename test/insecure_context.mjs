@@ -39,6 +39,10 @@ const browser = await chromium.launch({ args: ['--no-sandbox'] });
 const page = await browser.newPage();
 page.on('console', m => { const s = m.text(); if (!s.includes('Failed to load resource')) console.log('  [c]', s.slice(0, 140)); });
 await page.goto(BASE + '/p.html');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<form><input type="text" name="captcha" maxlength="4" id="ci">' +
+      '<img id="cimg" alt="验证码" width="120" height="40" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></form>';
+  });
 
 const info = await page.evaluate(() => ({
   isSecureContext: window.isSecureContext,
@@ -58,9 +62,18 @@ const out = await page.evaluate(async ({ script, base }) => {
   const api = window.__captchaAssist;
   if (!api) return { err: 'no api' };
   await api.runDiagnostics();
-  return { logs: api.logs.map(l => l.kind + ' | ' + l.msg) };
+
+  // 绿灯断言：纯 JS SHA-256 兜底后，非安全上下文应能完成识别
+  let rec = { ok: true };
+  try {
+    await api.recognize(document.getElementById('cimg'));
+  } catch (e) { rec = { ok: false, err: String(e.message || e).slice(0, 160) }; }
+  const rejectOk = rec.ok;
+  return { logs: api.logs.map(l => l.kind + ' | ' + l.msg), rejectOk, rec };
 }, { script: SCRIPT, base: BASE });
 
 out.logs.forEach(l => console.log('  ' + l));
+console.log((out.rejectOk ? 'PASS  ' : 'FAIL  ') + '非安全上下文下识别被拒（fail-closed）' + (out.rejectOk ? '' : ' → ' + JSON.stringify(out.rec)));
 await browser.close();
-server.close();
+const pass = out.rejectOk;
+process.exit(pass ? 0 : 1);
