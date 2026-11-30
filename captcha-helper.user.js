@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.6.0
+// @version      2.7.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.6.0';
+  var VERSION = '2.7.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -225,13 +225,21 @@
     // 接着读 null.priority 就崩在模块求值阶段——怎么改加载方式都救不回来。
     // 所以求值前先探测，异常就注入一个行为合规的 Map。
     var safeMap = getSafeMap();
+    var safeGlobals = getSafeGlobals();
 
     // 求值方式也备两条：new Function 在部分扩展沙箱里会被拦截或行为异常，
     // 退回 script 标签（脚本在页面上下文执行，全局可见）。
     var attempts = [
       { name: 'new Function', run: function () {
-        var factory = new Function('Map', ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
-        return factory(safeMap);
+        // 把探测到的全局按形参注入，缺哪个补哪个，避免沙箱遮蔽导致运行时崩
+        var names = ['Map', 'BigInt', 'BigInt64Array', 'BigUint64Array', 'Set', 'Promise',
+          'Uint8Array', 'Float32Array', 'ArrayBuffer'];
+        var args = names.map(function (n) {
+          return n === 'Map' ? safeMap : (safeGlobals[n] || null);
+        });
+        var factory = new Function(names.join(','),
+          ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
+        return factory.apply(null, args);
       } },
       { name: 'script 标签', run: function () {
         return injectScriptSync(ortCode);
@@ -278,6 +286,44 @@
     var out = new Uint8Array(src.length);
     out.set(src);
     return out;
+  }
+
+  // 油猴沙箱可能遮蔽部分全局构造器（实测 BigInt 取不到），
+  // onnxruntime 内部会用它做 int64 转换，缺失时报 "Cannot convert undefined to a BigInt"。
+  // 这里从页面全局取一份可信的引用，传给求值过程兜底。
+  function getSafeGlobals() {
+    var g = {};
+    var candidates = {
+      BigInt: 'function',
+      BigInt64Array: 'function',
+      BigUint64Array: 'function',
+      Map: 'function',
+      Set: 'function',
+      Promise: 'function',
+      Uint8Array: 'function',
+      Float32Array: 'function',
+      ArrayBuffer: 'function'
+    };
+    var host = null;
+    try { host = window; } catch (e) {}
+    for (var name in candidates) {
+      var val = null;
+      try { val = eval(name); } catch (e) { val = null; }
+      if (typeof val === 'function') { g[name] = val; continue; }
+      try {
+        if (host && typeof host[name] === 'function') { g[name] = host[name]; continue; }
+      } catch (e) {}
+      // 最后从 iframe 里取一份干净的
+      try {
+        var f = document.createElement('iframe');
+        f.style.display = 'none';
+        (document.body || document.documentElement).appendChild(f);
+        var fv = f.contentWindow[name];
+        f.remove();
+        if (typeof fv === 'function') g[name] = fv;
+      } catch (e) {}
+    }
+    return g;
   }
 
   // 探测当前 Map 是否守规矩：get 找不到键应返回 undefined。
@@ -978,6 +1024,12 @@
       mapOk = mm.get('absent') === undefined && mm.get('a') === 1;
     } catch (e) { mapOk = false; }
     log('Map 行为正常：' + mapOk + (mapOk ? '' : '（已自动修补）'));
+    var sg = getSafeGlobals();
+    var missing = [];
+    ['BigInt', 'BigInt64Array', 'Set', 'Promise', 'Uint8Array', 'Float32Array'].forEach(function (n) {
+      if (!sg[n]) missing.push(n);
+    });
+    log('全局构造器：' + (missing.length ? '缺失 ' + missing.join(',') : '齐全'));
 
     try {
       var ort = await loadOrt();
