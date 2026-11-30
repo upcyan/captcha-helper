@@ -51,6 +51,8 @@ const out = await page.evaluate(async ({ script, base }) => {
     });
   }
   window.Map = BrokenMap;
+  // 叠加 BigInt 遮蔽（用户环境两个问题并存）
+  delete window.BigInt;
 
   const store = {};
   window.GM_getValue = (k, d) => (k in store ? store[k] : d);

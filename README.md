@@ -201,7 +201,9 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检
 
 脚本现在求值前先探测 `Map` 是否守规矩，不守就注入一个按规范实现的替代品。
 
-2.7.0 又补了同类问题：沙箱遮蔽 `BigInt` 时 onnxruntime 报 `Cannot convert undefined to a BigInt`。但它的胶水模块经 blob URL 动态 import 运行在页面全局，形参注入无效——2.8.0 改为在求值前把可信引用**临时放回 window**，会话建好后再还原（`test/bigint_shadow.mjs` 覆盖）。
+2.7.0 又补了同类问题：沙箱遮蔽 `BigInt` 时 onnxruntime 报 `Cannot convert undefined to a BigInt`。但它的胶水模块经 blob URL 动态 import 运行在页面全局——**往 window 写引用的补丁在可写被拦截的代理下完全失效**（实测：set 假成功、读回仍是 undefined）。
+
+3.0.0 的最终方案：同源 iframe 就是一个沙箱碰不到的干净 realm。所有策略失败时，ORT 的求值、wasm 加载、会话创建、推理**全部迁入 iframe**，主页面只传像素数组、收回文本。识别路径变成三级：new Function → script 标签 → iframe 干净环境。
 
 2.7.0 又补了同类问题：有些沙箱还会遮蔽 `BigInt` 等全局构造器，onnxruntime 用它做 int64 转换，缺失时报 `Cannot convert undefined to a BigInt`。现在会把探测到的全局构造器按形参注入求值过程，缺哪个补哪个。自检日志里会写 `全局构造器：齐全/缺失 xxx`。
 

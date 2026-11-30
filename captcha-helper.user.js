@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.9.0
+// @version      3.0.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -36,7 +36,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.9.0';
+  var VERSION = '3.0.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -288,12 +288,10 @@
   // 所以不要指望全局变量，把模块包进函数、显式取回它的返回值。
   var ortLib = null;
 
-  function loadOrt() {
-    if (ortLib) return Promise.resolve(ortLib);
-    if (!ortCode) return downloadAsset('ortJs', '推理运行时').then(function (buf) {
-      ortCode = new TextDecoder('utf-8').decode(buf);
-      return loadOrt();
-    });
+  async function loadOrt() {
+    if (ortLib) return ortLib;
+    var jsBuf = await downloadAsset('ortJs', '推理运行时');
+    ortCode = new TextDecoder('utf-8').decode(jsBuf);
     // 有些油猴沙箱用代理改写全局，Map.prototype.get 找不到键时返回 null 而非 undefined。
     // onnxruntime 用 `backends.get(name) === void 0` 判断"未注册"，null 会让它误判，
     // 接着读 null.priority 就崩在模块求值阶段——怎么改加载方式都救不回来。
@@ -334,7 +332,7 @@
           if (lib && lib.InferenceSession) {
             ortLib = lib;
             if (i > 0) log('运行时通过「' + attempts[i].name + '」加载成功');
-            return Promise.resolve(ortLib);
+            return ortLib;
           }
           errors.push(attempts[i].name + ': 未返回 InferenceSession');
         } catch (e) {
@@ -353,6 +351,19 @@
         }
       }
       throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
+      // 两种求值方式都失败：多半是沙箱代理改写了全局原语（Map.get 返回 null、
+      // BigInt 遮蔽等）。退路：同源 iframe 的干净 realm——ORT 全生命周期在 iframe 里
+      // 执行，主页面沙箱代理碰不到它的全局。
+      try {
+        var realm = await createCleanRealm();
+        var lib = await realm.evalOrt(ortCode);
+        if (lib && lib.InferenceSession) {
+          ortLib = lib;
+          ortRealm = realm;
+          log('已切换到 iframe 干净环境加载运行时');
+          return ortLib;
+        }
+      } catch (e2) { errors.push('iframe realm: ' + String(e2 && e2.message || e2).slice(0, 90)); }
     } catch (e) {
       restoreWindowGlobals(savedGlobals);
       throw e;
@@ -487,6 +498,33 @@
   }
 
   // 用 script 标签求值，并读回它声明的 ort 变量。
+  // 同源 iframe = 干净 realm：页面沙箱代理包不到它的全局。
+  // ORT 求值、wasm 加载、会话创建、推理全部在 iframe 内完成，
+  // 主页面只把图片像素数组传过去、把文本结果拿回来。
+  function createCleanRealm() {
+    return new Promise(function (resolve, reject) {
+      var f = document.createElement('iframe');
+      f.style.display = 'none';
+      f.src = 'about:blank';
+      f.addEventListener('load', function () {
+        try {
+          var iw = f.contentWindow;
+          iw.__caBase = location.origin;
+          var realm = { win: iw };
+          realm.evalOrt = function (code) {
+            return iw.eval('(function(){' + code + ';return typeof ort!=="undefined"?ort:undefined;})()');
+          };
+          realm.createSession = function (mjsArr, wasmArr, modelArr, useBinary) {
+            iw.__in = { mjs: mjsArr, wasm: wasmArr, model: modelArr, useBinary: useBinary };
+            return iw.eval('(async function(){ var inn = window.__in; var ort = window.__caOrt; ort.env.wasm.numThreads = 1; ort.env.wasm.simd = true; ort.env.logLevel = "error"; if (inn.useBinary) { ort.env.wasm.wasmBinary = new Uint8Array(inn.wasm); ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})) }; } else { ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})), wasm: URL.createObjectURL(new Blob([inn.wasm], {type:"application/wasm"})) }; } var model = new Uint8Array(inn.model); var session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }); window.__caSession = session; return { inputNames: session.inputNames }; })()'); }; realm.run = function (pixels, width, height, charset) { iw.__caPixels = pixels; iw.__caH = height; iw.__caW = width; iw.__caCharset = charset; return iw.eval('(async function(){ var ort = window.__caOrt; var session = window.__caSession; var data = new Float32Array(window.__caPixels); var dims = [1, 1, window.__caH, window.__caW]; var tensor = new ort.Tensor("float32", data, dims); var feeds = {}; feeds[session.inputNames[0]] = tensor; var res = await session.run(feeds); var d = res[Object.keys(res)[0]]; var charset = window.__caCharset; var T = d.dims[0], C = d.dims[d.dims.length - 1]; var text = ""; var prev = -1; for (var t = 0; t < T; t++) { var b = t * C, best = 0, bv = -Infinity; for (var c = 0; c < C; c++) { var v = d.data[b + c]; if (v > bv) { bv = v; best = c; } } if (best !== 0 && best !== prev) text += charset[best] || ""; prev = best; } return text; })()');
+          };
+          resolve(realm);
+        } catch (e) { reject(e); }
+      });
+      (document.body || document.documentElement).appendChild(f);
+    });
+  }
+
   function injectScriptSync(code) {
     var holder = '__caOrtHolder' + Date.now();
     var s = document.createElement('script');
@@ -1169,6 +1207,5 @@
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
     else boot();
-
   }
 })();
