@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.4.0
+// @version      2.5.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.4.0';
+  var VERSION = '2.5.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -247,13 +247,22 @@
         if (/Content Security Policy|unsafe-eval/i.test(msg)) {
           throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
         }
-        errors.push(attempts[i].name + ': ' + msg.slice(0, 90));
+        // 把堆栈最内层几帧带上，否则只剩一句无从下手的 message
+        var frames = String(e && e.stack || '').split('\n')
+          .filter(function (l) { return /\bat\b/.test(l); })
+          .slice(0, 3)
+          .map(function (l) { return l.trim().replace(/^at\s+/, '').slice(0, 100); });
+        var detail = attempts[i].name + ': ' + msg.slice(0, 90);
+        if (frames.length) detail += ' <' + frames.join(' ↑ ') + '>';
+        errors.push(detail);
+        lastDiag = detail;
       }
     }
     throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
   }
 
   var ortCode = null;
+  var lastDiag = '';
 
   // wasm 运行时的 .wasm 文件必须能被 ORT 取到，这里把下载好的字节注入成 blob URL。
   // 油猴沙箱与页面的 ArrayBuffer 属于不同 realm，ORT 会以 "must be 'path' or 'buffer'"
@@ -903,6 +912,12 @@
     caps.push('Worker=' + (typeof Worker));
     caps.push('crossOriginIsolated=' + (typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : '?'));
     log('能力：' + caps.join(' '));
+
+    log('运行时脚本：' + (ortCode ? ortCode.length + ' 字符，开头 ' + JSON.stringify(ortCode.slice(0, 24)) : '未下载'));
+    if (typeof isSecureContext !== 'undefined') log('isSecureContext=' + isSecureContext);
+
+    log('运行时脚本：' + (ortCode ? ortCode.length + ' 字符，开头 ' + JSON.stringify(ortCode.slice(0, 24)) : '未下载'));
+    log('isSecureContext=' + (typeof isSecureContext !== 'undefined' ? isSecureContext : '?'));
 
     try {
       var ort = await loadOrt();
