@@ -1,4 +1,6 @@
-// 通过删除全局 BigInt 模拟沙箱遮蔽（脚本内 BigInt 标识符将解析失败）
+// BigInt 被遮蔽时的识别链路测试。
+// 注意：脚本用 (0,eval) 在全局求值，形参遮不住它；所以这里删除 window.BigInt
+// 再在无 BigInt 的全局里求值，才是真实场景。
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -30,36 +32,40 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(404); res.end('no');
 });
-await new Promise(r => server.listen(8975, '127.0.0.1', r));
-const BASE = 'http://127.0.0.1:8975';
+await new Promise(r => server.listen(8976, '127.0.0.1', r));
+const BASE = 'http://127.0.0.1:8976';
 
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
 const page = await browser.newPage();
 await page.goto(BASE + '/p.html');
 
 const out = await page.evaluate(async ({ script, base }) => {
-  // 在一个业务函数的局部作用域里遮蔽 BigInt，模拟脚本看到的环境
-  const store = {};
-  window.GM_getValue = (k, d) => (k in store ? store[k] : d);
-  window.GM_setValue = (k, v) => { store[k] = v; };
-  window.__CAPTCHA_ASSIST_NO_UI__ = true;
-  const origFetch = window.fetch.bind(window);
-  window.fetch = (u, o) => origFetch(String(u).replace(/^https:\/\/[^/]+.*\/([^/]+)$/, base + '/$1'), o);
-  document.body.innerHTML = '<form><input type="text" name="captcha" maxlength="4" id="ci">' +
-    '<img id="cimg" width="120" height="40" src="' + base + '/captcha.png"></form>';
+  // 删除全局 BigInt，模拟沙箱遮蔽（delete 后标识符解析为 undefined）
+  const savedBigInt = window.BigInt;
+  const hadBigInt = !!savedBigInt;
+  if (hadBigInt) delete window.BigInt;
 
-  // 用形参遮蔽：脚本内对 BigInt 的引用会解析到这个 undefined 形参
-  const shadow = new Function('BigInt', 'script', 'try { (0, eval)(script); } catch (e) { window.__ERR__ = String(e.message); }');
-  shadow(undefined, script);
-
-  if (window.__ERR__) return { err: window.__ERR__ };
-  const api = window.__captchaAssist;
-  if (!api) return { err: 'no api' };
   try {
-    const text = await api.recognize(document.getElementById('cimg'));
-    return { ok: true, text };
-  } catch (e) {
-    return { ok: false, err: String(e.message || e).slice(0, 200) };
+    const store = {};
+    window.GM_getValue = (k, d) => (k in store ? store[k] : d);
+    window.GM_setValue = (k, v) => { store[k] = v; };
+    window.__CAPTCHA_ASSIST_NO_UI__ = true;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (u, o) => origFetch(String(u).replace(/^https:\/\/[^/]+.*\/([^/]+)$/, base + '/$1'), o);
+    document.body.innerHTML = '<form><input type="text" name="captcha" maxlength="4" id="ci">' +
+      '<img id="cimg" width="120" height="40" src="' + base + '/captcha.png"></form>';
+
+    (0, eval)(script);
+    const api = window.__captchaAssist;
+    if (!api) return { err: 'no api' };
+    try {
+      const text = await api.recognize(document.getElementById('cimg'));
+      return { ok: true, text };
+    } catch (e) {
+      return { ok: false, err: String(e.message || e).slice(0, 200) };
+    }
+  } finally {
+    if (hadBigInt) window.BigInt = savedBigInt;
   }
 }, { script: SCRIPT, base: BASE });
 
@@ -67,3 +73,4 @@ const pass = out.ok && String(out.text).toUpperCase() === fx[0].truth;
 console.log((pass ? 'PASS  ' : 'FAIL  ') + JSON.stringify(out).slice(0, 220));
 await browser.close();
 server.close();
+process.exit(pass ? 0 : 1);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.7.0
+// @version      2.8.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -26,16 +26,17 @@
 // @noframes     false
 //
 // ── 更新检查 ──────────────────────────────────────────────
-// GitHub 的 raw 与 jsdelivr 在国内经常连不上，这里用可达的代理地址。
-// 拉不到更新很正常，直接重新下载脚本覆盖安装即可。
-// @updateURL    https://gh-proxy.com/https://raw.githubusercontent.com/upcyan/captcha-helper/main/captcha-helper.user.js
-// @downloadURL  https://gh-proxy.com/https://raw.githubusercontent.com/upcyan/captcha-helper/main/captcha-helper.user.js
+// 只指向 GitHub 直连。自动更新的代码会被脚本管理器无条件执行，
+// 不能经过可篡改内容的第三方代理；国内连不上就手动覆盖安装
+// （serve-install.sh 或重新下载）。
+// @updateURL    https://raw.githubusercontent.com/upcyan/captcha-helper/main/captcha-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/upcyan/captcha-helper/main/captcha-helper.user.js
 // ==/UserScript==
 
 (function () {
   'use strict';
 
-  var VERSION = '2.7.0';
+  var VERSION = '2.8.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -62,7 +63,6 @@
     engine: 'local',          // local = 浏览器内推理；server = 自建识别服务
     endpoint: 'http://127.0.0.1:8848/ocr',
     autoSubmit: false,
-    autoOnChange: true,
     uppercase: true,
     hidePill: false,
     minLen: 3,
@@ -152,7 +152,10 @@
         progress('下载' + (label || asset.name) + '（' + (i + 1) + '/' + MIRRORS.length + '）…');
         var buf = await fetchBinary(url, asset.name.endsWith('.wasm') ? 180000 : 240000);
         var hex = await sha256Hex(buf);
-        if (hex && hex !== asset.sha256) { lastErr = new Error('校验失败'); continue; }
+        // fail-closed：校验不了（如 HTTP 页面下 crypto.subtle 缺失）就拒绝，
+        // 下载内容会被 new Function 执行，不能没有完整性保证。
+        if (!hex) { lastErr = new Error('无法校验下载内容（crypto.subtle 不可用）'); continue; }
+        if (hex !== asset.sha256) { lastErr = new Error('校验失败'); continue; }
         return buf;
       } catch (e) { lastErr = e; }
     }
@@ -226,17 +229,23 @@
     // 所以求值前先探测，异常就注入一个行为合规的 Map。
     var safeMap = getSafeMap();
     var safeGlobals = getSafeGlobals();
+    // ORT 的 mjs 胶水通过 blob URL 动态 import，运行在页面全局作用域——
+    // new Function 的形参注入对它无效。沙箱若遮蔽了它需要的全局（实测 BigInt），
+    // 只能在求值前把引用临时放回 window，会话建好后再还原。
+    var savedGlobals = patchWindowGlobals(safeGlobals);
+    restoreWindowGlobalsLater(savedGlobals);
 
     // 求值方式也备两条：new Function 在部分扩展沙箱里会被拦截或行为异常，
     // 退回 script 标签（脚本在页面上下文执行，全局可见）。
     var attempts = [
       { name: 'new Function', run: function () {
-        // 把探测到的全局按形参注入，缺哪个补哪个，避免沙箱遮蔽导致运行时崩
-        var names = ['Map', 'BigInt', 'BigInt64Array', 'BigUint64Array', 'Set', 'Promise',
-          'Uint8Array', 'Float32Array', 'ArrayBuffer'];
-        var args = names.map(function (n) {
-          return n === 'Map' ? safeMap : (safeGlobals[n] || null);
-        });
+        // 只注入"确认存在"的构造器。传 undefined 形参比不传更糟：
+        // 形参会在函数作用域里遮蔽全局，把"继承正常全局"这条路也堵死。
+        var names = [], args = [];
+        for (var n in safeGlobals) {
+          if (n === 'Map') { names.push('Map'); args.push(safeMap); continue; }
+          names.push(n); args.push(safeGlobals[n]);
+        }
         var factory = new Function(names.join(','),
           ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
         return factory.apply(null, args);
@@ -247,32 +256,36 @@
     ];
 
     var errors = [];
-    for (var i = 0; i < attempts.length; i++) {
-      try {
-        var lib = attempts[i].run();
-        if (lib && lib.InferenceSession) {
-          ortLib = lib;
-          if (i > 0) log('运行时通过「' + attempts[i].name + '」加载成功');
-          return Promise.resolve(ortLib);
+    try {
+      for (var i = 0; i < attempts.length; i++) {
+        try {
+          var lib = attempts[i].run();
+          if (lib && lib.InferenceSession) {
+            ortLib = lib;
+            if (i > 0) log('运行时通过「' + attempts[i].name + '」加载成功');
+            return Promise.resolve(ortLib);
+          }
+          errors.push(attempts[i].name + ': 未返回 InferenceSession');
+        } catch (e) {
+          var msg = String(e && e.message || e);
+          if (/Content Security Policy|unsafe-eval/i.test(msg)) {
+            throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
+          }
+          var frames = String(e && e.stack || '').split('\n')
+            .filter(function (l) { return /\bat\b/.test(l); })
+            .slice(0, 3)
+            .map(function (l) { return l.trim().replace(/^at\s+/, '').slice(0, 100); });
+          var detail = attempts[i].name + ': ' + msg.slice(0, 90);
+          if (frames.length) detail += ' <' + frames.join(' ↑ ') + '>';
+          errors.push(detail);
+          lastDiag = detail;
         }
-        errors.push(attempts[i].name + ': 未返回 InferenceSession');
-      } catch (e) {
-        var msg = String(e && e.message || e);
-        if (/Content Security Policy|unsafe-eval/i.test(msg)) {
-          throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
-        }
-        // 把堆栈最内层几帧带上，否则只剩一句无从下手的 message
-        var frames = String(e && e.stack || '').split('\n')
-          .filter(function (l) { return /\bat\b/.test(l); })
-          .slice(0, 3)
-          .map(function (l) { return l.trim().replace(/^at\s+/, '').slice(0, 100); });
-        var detail = attempts[i].name + ': ' + msg.slice(0, 90);
-        if (frames.length) detail += ' <' + frames.join(' ↑ ') + '>';
-        errors.push(detail);
-        lastDiag = detail;
       }
+      throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
+    } catch (e) {
+      restoreWindowGlobals(savedGlobals);
+      throw e;
     }
-    throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
   }
 
   var ortCode = null;
@@ -324,6 +337,35 @@
       } catch (e) {}
     }
     return g;
+  }
+
+  // 把页面上缺失/被遮蔽的全局临时补回 window，供 blob URL 动态 import 的
+  // ORT 胶水模块使用；返回还原表，加载完成后由 restoreWindowGlobals 恢复。
+  function patchWindowGlobals(safeGlobals) {
+    var patched = {};
+    for (var name in safeGlobals) {
+      var v = safeGlobals[name];
+      if (!v) continue;
+      var present = false;
+      try { present = typeof window[name] === 'function'; } catch (e) {}
+      if (!present) {
+        try { window[name] = v; patched[name] = true; } catch (e) {}
+      }
+    }
+    return patched;
+  }
+
+  // 还原不跟随 loadOrt 的 finally：会话创建（乃至首次推理回调）仍需要这些全局。
+  // 延迟到所有 loadOrt 使用方结束（会话缓存命中或全部策略失败）后执行。
+  function restoreWindowGlobals(patched) {
+    for (var name in patched) {
+      try { delete window[name]; } catch (e) {}
+    }
+  }
+
+  function restoreWindowGlobalsLater(patched) {
+    // 会话成功后下一轮宏任务还原；失败也还原（由 getSession 的错误路径覆盖）。
+    setTimeout(function () { restoreWindowGlobals(patched); }, 30000);
   }
 
   // 探测当前 Map 是否守规矩：get 找不到键应返回 undefined。
@@ -857,27 +899,6 @@
     } finally { running = false; }
   }
 
-  var timer = null;
-  function scheduleScan(delay) {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(function () { timer = null; scan(); }, delay || 500);
-  }
-
-  function observe() {
-    if (!document.body || typeof MutationObserver === 'undefined') return;
-    var mo = new MutationObserver(function (records) {
-      if (!cfg.enabled || !cfg.autoOnChange) return;
-      for (var i = 0; i < records.length; i++) {
-        var r = records[i];
-        if (r.type === 'attributes' || (r.addedNodes && r.addedNodes.length)) { scheduleScan(700); return; }
-      }
-    });
-    mo.observe(document.body, {
-      childList: true, subtree: true,
-      attributes: true, attributeFilter: ['src', 'style', 'class']
-    });
-  }
-
   // ---------- 面板 ----------
 
   var ui = { root: null, body: null, log: null, pill: null, status: null };
@@ -934,8 +955,7 @@
       '<span class="ca-btn" id="ca-close">收起</span></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-enabled"> 启用</label>',
       '    <label><input type="checkbox" id="ca-autosubmit"> 自动提交</label></div>',
-      '  <div class="ca-row"><label><input type="checkbox" id="ca-autochange"> 刷新后识别</label>',
-      '    <label><input type="checkbox" id="ca-uppercase"> 转大写</label></div>',
+      '  <div class="ca-row"><label><input type="checkbox" id="ca-uppercase"> 转大写</label></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-hidepill"> 隐藏悬浮条</label>',
       '    <span id="ca-hint" style="color:#999;font-size:11px">用油猴菜单恢复</span></div>',
       '  <div class="ca-row"><label>识别方式</label><select id="ca-engine">',
@@ -960,7 +980,6 @@
     var $ = function (id) { return root.querySelector('#' + id); };
     $('ca-enabled').checked = cfg.enabled;
     $('ca-autosubmit').checked = cfg.autoSubmit;
-    $('ca-autochange').checked = cfg.autoOnChange;
     $('ca-uppercase').checked = cfg.uppercase;
     $('ca-hidepill').checked = cfg.hidePill;
     $('ca-engine').value = cfg.engine;
@@ -973,10 +992,8 @@
     $('ca-enabled').addEventListener('change', function (e) {
       cfg.enabled = e.target.checked; saveCfg();
       ui.pill.className = cfg.enabled ? '' : 'ca-off';
-      if (cfg.enabled) scheduleScan(200);
     });
     $('ca-autosubmit').addEventListener('change', function (e) { cfg.autoSubmit = e.target.checked; saveCfg(); });
-    $('ca-autochange').addEventListener('change', function (e) { cfg.autoOnChange = e.target.checked; saveCfg(); });
     $('ca-uppercase').addEventListener('change', function (e) { cfg.uppercase = e.target.checked; saveCfg(); });
     $('ca-hidepill').addEventListener('change', function (e) {
       cfg.hidePill = e.target.checked; saveCfg();
@@ -998,64 +1015,44 @@
 
   // ---------- 环境自检 ----------
 
-  // 出错时用户只需要看日志，不用开控制台找堆栈。
-  async function runDiagnostics() {
+  // 只读检查：不下载资源、不求值远程代码、不创建模型会话。
+  // 之前的诊断会逐个策略创建会话，在受限沙箱里把页面拖到无响应。
+  function runDiagnostics() {
     log('===== 开始自检 v' + VERSION + ' =====');
-    log('页面：' + location.host + '  UA：' + (navigator.userAgent.match(/Chrome\/[\d.]+/) || ['?'])[0]);
+    log('页面：' + location.host + (location.protocol === 'https:' ? ' (https)' : ' (http)'));
+    log('isSecureContext=' + (typeof isSecureContext !== 'undefined' ? isSecureContext : '?'));
 
-    // 关键 API 是否可用
     var caps = [];
     caps.push('fetch=' + (typeof fetch));
     caps.push('crypto.subtle=' + (!!(typeof crypto !== 'undefined' && crypto.subtle)));
     caps.push('Blob=' + (typeof Blob));
     caps.push('Worker=' + (typeof Worker));
-    caps.push('crossOriginIsolated=' + (typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : '?'));
+    caps.push('WebAssembly=' + (typeof WebAssembly));
     log('能力：' + caps.join(' '));
 
-    log('运行时脚本：' + (ortCode ? ortCode.length + ' 字符，开头 ' + JSON.stringify(ortCode.slice(0, 24)) : '未下载'));
-    if (typeof isSecureContext !== 'undefined') log('isSecureContext=' + isSecureContext);
-
-    log('运行时脚本：' + (ortCode ? ortCode.length + ' 字符，开头 ' + JSON.stringify(ortCode.slice(0, 24)) : '未下载'));
-    log('isSecureContext=' + (typeof isSecureContext !== 'undefined' ? isSecureContext : '?'));
     var mapOk = true;
     try {
       var mm = new Map();
       mm.set('a', 1);
       mapOk = mm.get('absent') === undefined && mm.get('a') === 1;
     } catch (e) { mapOk = false; }
-    log('Map 行为正常：' + mapOk + (mapOk ? '' : '（已自动修补）'));
-    var sg = getSafeGlobals();
+    log('Map 行为正常：' + mapOk);
+
     var missing = [];
-    ['BigInt', 'BigInt64Array', 'Set', 'Promise', 'Uint8Array', 'Float32Array'].forEach(function (n) {
-      if (!sg[n]) missing.push(n);
+    ['BigInt', 'BigInt64Array', 'BigUint64Array', 'Set', 'Promise', 'Uint8Array', 'Float32Array', 'ArrayBuffer'].forEach(function (n) {
+      try { if (typeof eval(n) !== 'function') missing.push(n); } catch (e) { missing.push(n); }
     });
     log('全局构造器：' + (missing.length ? '缺失 ' + missing.join(',') : '齐全'));
 
-    try {
-      var ort = await loadOrt();
-      log('运行时模块加载成功，版本 ' + ((ort.env && ort.env.versions && ort.env.versions.web) || '?'));
-    } catch (e) {
-      log('运行时模块加载失败：' + e.message, 'error');
-      log('===== 自检结束 =====');
-      return;
-    }
+    var cachedModel = gmGet(MODEL_CACHE_KEY + '_model', '');
+    log('已缓存模型：' + (cachedModel ? '是（' + Math.round(cachedModel.length * 3 / 4 / 1048576) + ' MB）' : '否'));
+    log('识别方式：' + (cfg.engine === 'server' ? '自建服务 ' + cfg.endpoint : '浏览器内推理'));
 
-    // 逐个策略试，把真实错误暴露出来
-    var ortRef = ortLib;
-    var strategies = ['blob', 'binary', 'dataurl', 'mirror'];
-    for (var i = 0; i < strategies.length; i++) {
-      var s = strategies[i];
-      try {
-        progress('自检：' + s);
-        var sess = await createSessionWith(ortRef, s);
-        log('策略 ' + s + ' 可用（输入 ' + sess.inputNames.join(',') + '）');
-        if (!cache.session) cache.session = sess;
-      } catch (e) {
-        log('策略 ' + s + ' 不可用：' + String(e && e.message || e).slice(0, 120), 'warn');
-      }
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      log('注意：当前是 HTTP 非安全上下文，无法校验下载内容，浏览器内推理已被禁用。', 'warn');
+      log('请使用「自建服务」模式，或改用 https / localhost 访问站点。', 'warn');
     }
-    progress('');
-    log('===== 自检结束，把以上日志发我即可定位 =====');
+    log('===== 自检结束（只读，未加载任何远程代码）=====');
   }
 
   // ---------- 启动 ----------
@@ -1071,8 +1068,9 @@
         getSession().then(function () { log('模型已就绪并缓存'); }, function (e) { log('模型下载失败：' + e.message, 'error'); });
       });
     }
-    observe();
-    if (cfg.enabled) scheduleScan(800);
+    // 不做任何自动扫描：识别只由「立即识别」按钮或油猴菜单触发。
+    // 自动执行会在含验证码的页面上静默下载运行时并创建会话，
+    // 在受限沙箱里已实测把页面拖到无响应。
   }
 
   if (typeof window !== 'undefined') {
@@ -1100,6 +1098,6 @@
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
     else boot();
-    window.addEventListener('load', function () { if (cfg.enabled) scheduleScan(400); });
+
   }
 })();
