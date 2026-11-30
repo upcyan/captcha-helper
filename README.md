@@ -150,6 +150,8 @@ node test/verify_userscript.mjs    # 脚本内 CTC 解码 == 基准
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_e2e.mjs
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_csp.mjs   # 沙箱隔离与 CSP 降级
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pill_visibility.mjs  # 悬浮条显隐与 @match 停用
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/sandbox_e2e.mjs      # 沙箱隔离下完整识别
+node test/header_hygiene.mjs                                           # 头部元数据卫生
 
 # 更新链路自检
 ./check-update.sh
@@ -187,6 +189,8 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pill_visibility.mjs  # 悬浮�
 - 脚本不持久化识别出的文本，日志只在内存里留最近 40 条。
 
 ## 九、常见问题
+
+**面板报 `Cannot read properties of null (reading 'priority')`**：这是 2.1.x 的问题，已修复。原因是跨 realm 的 ArrayBuffer 不被 onnxruntime 接受——油猴沙箱与页面的缓冲区属于不同 JS 世界，ORT 拿去用会失败。2.2.0 会在当前上下文重建缓冲区。
 
 **点击更新没反应**：当前安装的版本头部没有 `@updateURL`（这次才加上），重新下载覆盖安装一次，之后才能自动更新。代理不通时也更新不了，手动覆盖即可。
 

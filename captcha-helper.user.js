@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.1.2
+// @version      2.2.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.0.0';
+  var VERSION = '2.2.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -238,6 +238,15 @@
   var ortCode = null;
 
   // wasm 运行时的 .wasm 文件必须能被 ORT 取到，这里把下载好的字节注入成 blob URL。
+  // 油猴沙箱与页面的 ArrayBuffer 属于不同 realm，ORT 会以 "must be 'path' or 'buffer'"
+  // 或读取 null 属性的方式失败。用本上下文的 Uint8Array 重建一份，配型才对得上。
+  function toLocalBuffer(buf) {
+    var src = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    var out = new Uint8Array(src.length);
+    out.set(src);
+    return out;
+  }
+
   function wasmBlobUrl(buf, type) {
     var blob = new Blob([buf], { type: type || 'application/wasm' });
     return URL.createObjectURL(blob);
@@ -253,14 +262,15 @@
       var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
       var wasmBuf = await downloadAsset('ortWasm', '运行时组件');
       ort.env.wasm.wasmPaths = {
-        mjs: wasmBlobUrl(mjsBuf, 'text/javascript'),
-        wasm: wasmBlobUrl(wasmBuf)
+        mjs: wasmBlobUrl(toLocalBuffer(mjsBuf), 'text/javascript'),
+        wasm: wasmBlobUrl(toLocalBuffer(wasmBuf))
       };
       ort.env.wasm.numThreads = 1;
       ort.env.wasm.simd = true;
       ort.env.logLevel = 'error';
 
-      var model = await getModelBuffer();
+      // 跨 realm 的缓冲区 ORT 不认，必须在当前上下文重建
+      var model = toLocalBuffer(await getModelBuffer());
       var session = await ort.InferenceSession.create(model, {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all'
@@ -731,16 +741,19 @@
       '.ca-line{white-space:pre-wrap;word-break:break-all;color:#555}',
       '.ca-error{color:#c0392b}.ca-warn{color:#b7791f}',
       '#ca-title{font-weight:600;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px}',
-      '#ca-status{color:#888;font-size:11px;margin-top:4px;min-height:16px}'
+      '#ca-status{color:#888;font-size:11px;margin-top:4px;min-height:16px}',
+      '#ca-pill-ver{opacity:.55;font-size:11px}',
+      '#ca-ver{color:#999;font-size:11px;font-weight:400}'
     ].join('\n');
     document.head.appendChild(style);
 
     var root = document.createElement('div');
     root.id = 'ca-root';
     root.innerHTML = [
-      '<div id="ca-pill">验证码助手</div>',
+      '<div id="ca-pill">验证码助手 <span id="ca-pill-ver">v' + VERSION + '</span></div>',
       '<div id="ca-body">',
-      '  <div id="ca-title"><span>验证码自动识别</span><span class="ca-btn" id="ca-close">收起</span></div>',
+      '  <div id="ca-title"><span>验证码自动识别 <span id="ca-ver">v' + VERSION + '</span></span>' +
+      '<span class="ca-btn" id="ca-close">收起</span></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-enabled"> 启用</label>',
       '    <label><input type="checkbox" id="ca-autosubmit"> 自动提交</label></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-autochange"> 刷新后识别</label>',
