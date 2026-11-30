@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.3.0
+// @version      2.4.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.3.0';
+  var VERSION = '2.4.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -220,19 +220,37 @@
       ortCode = new TextDecoder('utf-8').decode(buf);
       return loadOrt();
     });
-    try {
-      var factory = new Function(ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
-      var lib = factory();
-      if (!lib || !lib.InferenceSession) throw new Error('返回对象缺少 InferenceSession');
-      ortLib = lib;
-      return Promise.resolve(ortLib);
-    } catch (e) {
-      var msg = String(e && e.message || e);
-      if (/Content Security Policy|unsafe-eval/i.test(msg)) {
-        throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
+    // 求值方式也备两条：new Function 在部分扩展沙箱里会被拦截或行为异常，
+    // 退回 script 标签（脚本在页面上下文执行，全局可见）。
+    var attempts = [
+      { name: 'new Function', run: function () {
+        var factory = new Function(ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
+        return factory();
+      } },
+      { name: 'script 标签', run: function () {
+        return injectScriptSync(ortCode);
+      } }
+    ];
+
+    var errors = [];
+    for (var i = 0; i < attempts.length; i++) {
+      try {
+        var lib = attempts[i].run();
+        if (lib && lib.InferenceSession) {
+          ortLib = lib;
+          if (i > 0) log('运行时通过「' + attempts[i].name + '」加载成功');
+          return Promise.resolve(ortLib);
+        }
+        errors.push(attempts[i].name + ': 未返回 InferenceSession');
+      } catch (e) {
+        var msg = String(e && e.message || e);
+        if (/Content Security Policy|unsafe-eval/i.test(msg)) {
+          throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
+        }
+        errors.push(attempts[i].name + ': ' + msg.slice(0, 90));
       }
-      throw new Error('推理运行时加载失败：' + msg);
     }
+    throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
   }
 
   var ortCode = null;
@@ -245,6 +263,18 @@
     var out = new Uint8Array(src.length);
     out.set(src);
     return out;
+  }
+
+  // 用 script 标签求值，并读回它声明的 ort 变量。
+  function injectScriptSync(code) {
+    var holder = '__caOrtHolder' + Date.now();
+    var s = document.createElement('script');
+    s.textContent = code + '\n;window["' + holder + '"] = typeof ort !== "undefined" ? ort : undefined;';
+    (document.head || document.documentElement).appendChild(s);
+    s.remove();
+    var lib = window[holder];
+    try { delete window[holder]; } catch (e) {}
+    return lib;
   }
 
   function wasmBlobUrl(buf, type) {

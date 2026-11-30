@@ -1,0 +1,66 @@
+// 复现非安全上下文（http://局域网IP），此时 crypto.subtle 不存在
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { chromium } from 'playwright';
+
+const SCRIPT = fs.readFileSync('captcha-helper.user.js', 'utf8');
+const fx = JSON.parse(fs.readFileSync('test/fixtures/fixtures.json', 'utf8'));
+const HOST = process.env.HOST_IP || '192.168.68.51';
+const PORT = 8966;
+
+const server = http.createServer((req, res) => {
+  const u = req.url.split('?')[0];
+  if (u === '/' || u === '/p.html') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><meta charset=utf-8></head><body></body></html>');
+    return;
+  }
+  if (u === '/captcha.png') {
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(Buffer.from(fx[0].dataUrl.split(',')[1], 'base64'));
+    return;
+  }
+  const f = path.join('assets', path.basename(u));
+  if (fs.existsSync(f)) {
+    const ext = path.extname(f);
+    const mime = ext === '.mjs' ? 'text/javascript' : ext === '.wasm' ? 'application/wasm'
+      : ext === '.json' ? 'application/json' : 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': mime, 'Access-Control-Allow-Origin': '*' });
+    res.end(fs.readFileSync(f));
+    return;
+  }
+  res.writeHead(404); res.end('no');
+});
+await new Promise(r => server.listen(PORT, '0.0.0.0', r));
+const BASE = 'http://' + HOST + ':' + PORT;
+
+const browser = await chromium.launch({ args: ['--no-sandbox'] });
+const page = await browser.newPage();
+page.on('console', m => { const s = m.text(); if (!s.includes('Failed to load resource')) console.log('  [c]', s.slice(0, 140)); });
+await page.goto(BASE + '/p.html');
+
+const info = await page.evaluate(() => ({
+  isSecureContext: window.isSecureContext,
+  subtle: !!(crypto && crypto.subtle),
+  origin: location.origin,
+}));
+console.log('环境:', JSON.stringify(info));
+
+const out = await page.evaluate(async ({ script, base }) => {
+  const store = {};
+  window.GM_getValue = (k, d) => (k in store ? store[k] : d);
+  window.GM_setValue = (k, v) => { store[k] = v; };
+  window.__CAPTCHA_ASSIST_NO_UI__ = true;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = (u, o) => origFetch(String(u).replace(/^https:\/\/[^/]+.*\/([^/]+)$/, base + '/$1'), o);
+  (0, eval)(script);
+  const api = window.__captchaAssist;
+  if (!api) return { err: 'no api' };
+  await api.runDiagnostics();
+  return { logs: api.logs.map(l => l.kind + ' | ' + l.msg) };
+}, { script: SCRIPT, base: BASE });
+
+out.logs.forEach(l => console.log('  ' + l));
+await browser.close();
+server.close();
