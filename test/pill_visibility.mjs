@@ -10,7 +10,8 @@ const check = (n, ok, d) => { results.push(ok); console.log((ok ? 'PASS  ' : 'FA
 const header = SCRIPT.slice(0, SCRIPT.indexOf('==/UserScript=='));
 const activeMatch = header.split('\n').filter(l => /^\/\/\s*@match/.test(l.trim()));
 check('没有生效的 @match（默认不在任何页面运行）', activeMatch.length === 0, JSON.stringify(activeMatch));
-check('header 里保留了 @match 示例供手动启用', /\/\/\s*\/\/\s*@match/.test(header), '未找到注释掉的示例');
+// 头部不能出现任何 @match 字样：管理器会把注释里的示例也解析成真实规则。
+check('header 不含 @match 字样（避免被误解析）', !/@match/i.test(header), '头部仍出现 @match');
 check('默认配置 hidePill 为 false', /hidePill:\s*false/.test(SCRIPT), '未找到 hidePill:false');
 
 const browser = await chromium.launch({ args: ['--no-sandbox'] });
