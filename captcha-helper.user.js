@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      2.5.0
+// @version      2.6.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -35,7 +35,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.5.0';
+  var VERSION = '2.6.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -220,12 +220,18 @@
       ortCode = new TextDecoder('utf-8').decode(buf);
       return loadOrt();
     });
+    // 有些油猴沙箱用代理改写全局，Map.prototype.get 找不到键时返回 null 而非 undefined。
+    // onnxruntime 用 `backends.get(name) === void 0` 判断"未注册"，null 会让它误判，
+    // 接着读 null.priority 就崩在模块求值阶段——怎么改加载方式都救不回来。
+    // 所以求值前先探测，异常就注入一个行为合规的 Map。
+    var safeMap = getSafeMap();
+
     // 求值方式也备两条：new Function 在部分扩展沙箱里会被拦截或行为异常，
     // 退回 script 标签（脚本在页面上下文执行，全局可见）。
     var attempts = [
       { name: 'new Function', run: function () {
-        var factory = new Function(ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
-        return factory();
+        var factory = new Function('Map', ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
+        return factory(safeMap);
       } },
       { name: 'script 标签', run: function () {
         return injectScriptSync(ortCode);
@@ -272,6 +278,53 @@
     var out = new Uint8Array(src.length);
     out.set(src);
     return out;
+  }
+
+  // 探测当前 Map 是否守规矩：get 找不到键应返回 undefined。
+  // 不守规矩时给一个数组实现的等价物，语义按规范来。
+  function getSafeMap() {
+    var broken = false;
+    try {
+      var m = new Map();
+      m.set('k', 1);
+      if (m.get('k') !== 1) broken = true;
+      if (m.get('absent') !== undefined) broken = true;
+      if (m.has('absent') !== false) broken = true;
+    } catch (e) { broken = true; }
+    if (!broken) return Map;
+
+    function SafeMap(iter) {
+      this._keys = [];
+      this._vals = [];
+      if (iter) {
+        for (var i = 0; i < iter.length; i++) this.set(iter[i][0], iter[i][1]);
+      }
+    }
+    SafeMap.prototype.set = function (k, v) {
+      var i = this._keys.indexOf(k);
+      if (i === -1) { this._keys.push(k); this._vals.push(v); }
+      else { this._vals[i] = v; }
+      return this;
+    };
+    SafeMap.prototype.get = function (k) {
+      var i = this._keys.indexOf(k);
+      return i === -1 ? undefined : this._vals[i];
+    };
+    SafeMap.prototype.has = function (k) { return this._keys.indexOf(k) !== -1; };
+    SafeMap.prototype['delete'] = function (k) {
+      var i = this._keys.indexOf(k);
+      if (i === -1) return false;
+      this._keys.splice(i, 1); this._vals.splice(i, 1);
+      return true;
+    };
+    SafeMap.prototype.forEach = function (cb, thisArg) {
+      for (var i = 0; i < this._keys.length; i++) cb.call(thisArg, this._vals[i], this._keys[i], this);
+    };
+    SafeMap.prototype.clear = function () { this._keys = []; this._vals = []; };
+    Object.defineProperty(SafeMap.prototype, 'size', {
+      get: function () { return this._keys.length; }
+    });
+    return SafeMap;
   }
 
   // 用 script 标签求值，并读回它声明的 ort 变量。
@@ -918,6 +971,13 @@
 
     log('运行时脚本：' + (ortCode ? ortCode.length + ' 字符，开头 ' + JSON.stringify(ortCode.slice(0, 24)) : '未下载'));
     log('isSecureContext=' + (typeof isSecureContext !== 'undefined' ? isSecureContext : '?'));
+    var mapOk = true;
+    try {
+      var mm = new Map();
+      mm.set('a', 1);
+      mapOk = mm.get('absent') === undefined && mm.get('a') === 1;
+    } catch (e) { mapOk = false; }
+    log('Map 行为正常：' + mapOk + (mapOk ? '' : '（已自动修补）'));
 
     try {
       var ort = await loadOrt();
