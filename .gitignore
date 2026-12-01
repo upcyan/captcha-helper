@@ -32,3 +32,13 @@ Thumbs.db
 test/artifacts/
 .edge-ext-live/
 .edge-profile-live/
+
+# 本地探针临时目录
+.edge-ext-iso/
+.edge-profile-iso/
+.edge-ext-live/
+.edge-profile-live/
+.edge-profile-dbg/
+.edge-profile-dbg2/
+.tmp-diag/
+.probe-iso.mjs

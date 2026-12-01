@@ -52,6 +52,34 @@ const ctx = await chromium.launchPersistentContext(userDataDir, {
   args: ['--no-sandbox', '--disable-extensions-except=' + EXT_DIR, '--load-extension=' + EXT_DIR],
 });
 
+// FAKE_BIGINT=1：注入一个"看起来像函数、语义不对"的 BigInt，复现安全软件 polyfill
+// （卡巴斯基网页防护就这么干：typeof 是 function，BigInt(1) 返回的不是 bigint）。
+if (process.env.FAKE_BIGINT === '1') {
+  await ctx.addInitScript(() => {
+    const Native = window.BigInt;
+    function FakeBigInt(v) { this.value = String(v); }
+    FakeBigInt.asIntN = Native.asIntN;
+    FakeBigInt.asUintN = Native.asUintN;
+    FakeBigInt.prototype.toString = function () { return this.value; };
+    Object.defineProperty(window, 'BigInt', { value: FakeBigInt, writable: true, configurable: true });
+  });
+  console.log('已注入假 BigInt（模拟安全软件 polyfill）');
+}
+
+// FAKE_BIGINT=1：注入一个"看起来像函数、语义不对"的 BigInt，复现安全软件 polyfill
+// （卡巴斯基网页防护就这么干：typeof 是 function，BigInt(1) 返回的不是 bigint）。
+if (process.env.FAKE_BIGINT === '1') {
+  await ctx.addInitScript(() => {
+    const Native = window.BigInt;
+    function FakeBigInt(v) { this.value = String(v); }
+    FakeBigInt.asIntN = Native.asIntN;
+    FakeBigInt.asUintN = Native.asUintN;
+    FakeBigInt.prototype.toString = function () { return this.value; };
+    Object.defineProperty(window, 'BigInt', { value: FakeBigInt, writable: true, configurable: true });
+  });
+  console.log('已注入假 BigInt（模拟安全软件 polyfill）');
+}
+
 // 资源从仓库本地镜像取（与 Release 字节一致，SHA-256 校验照旧）；EDGE_REAL_NET=1 时走真实源
 if (!REAL_NET) {
   await ctx.route(ASSET_RE, async (route) => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.1.0
+// @version      3.2.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -36,7 +36,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.1.0';
+  var VERSION = '3.2.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -290,6 +290,9 @@
   // 非空表示整个 ORT 生命周期都在同源 iframe 的干净 realm 里跑，
   // 页面自己的全局（BigInt/Map 的 polyfill）碰不到它。
   var ortRealm = null;
+  // 非空表示推理跑在 Worker 里：Worker 的全局与页面/DOM 完全不相交，
+  // 安全软件的内容脚本和油猴沙箱的代理都碰不到它。
+  var ortWorker = null;
   // 当前生效的全局补丁（还原表）；非空表示页面全局已被临时换成原生实现。
   var activeGlobalPatch = null;
 
@@ -301,6 +304,89 @@
       if (typeof BigInt !== 'function') return false;
       return typeof BigInt(1) === 'bigint';
     } catch (e) { return false; }
+  }
+
+  // Worker 版干净 realm：用 classic worker + importScripts 加载 ORT。
+  // 之所以比 iframe 更硬：iframe 里的全局仍可能被安全软件的页面注入脚本污染，
+  // Worker 没有 DOM，内容脚本注入不进来。
+  function createWorkerRealm(ortText, mjsBuf, wasmBuf, modelBuf, charset) {
+    return new Promise(function (resolve, reject) {
+      var src = [
+        'var ort=null,session=null,cs=null;',
+        'self.onmessage=async function(e){var m=e.data;try{',
+        'if(m.type==="init"){',
+        // Worker 的 location 是 blob: URL，ORT 拿它当 base 解析相对路径会抛 Invalid URL，
+        // 这里把主页面的 origin 作为兜底 base 塞进 URL 构造函数。
+        'var __O=self.URL;function __U(u,b){if(b){try{return new __O(u,b);}catch(e){}}return new __O(u,m.base);}',
+        '__U.prototype=__O.prototype;__U.createObjectURL=function(x){return __O.createObjectURL(x);};__U.revokeObjectURL=function(x){return __O.revokeObjectURL(x);};self.URL=__U;',
+        'importScripts(m.ortUrl);',
+        'ort=self.ort;if(!ort||!ort.InferenceSession)throw new Error("worker 里拿不到 ort");',
+        'ort.env.wasm.numThreads=1;ort.env.wasm.simd=true;ort.env.logLevel="error";',
+        'ort.env.wasm.wasmBinary=new Uint8Array(m.wasm);',
+        'ort.env.wasm.wasmPaths={mjs:URL.createObjectURL(new Blob([m.mjs],{type:"text/javascript"}))};',
+        'session=await ort.InferenceSession.create(new Uint8Array(m.model),{executionProviders:["wasm"],graphOptimizationLevel:"all"});',
+        'cs=m.charset;self.postMessage({id:m.id,ok:true});return;}',
+        'if(m.type==="run"){',
+        'var data=new Float32Array(m.pixels);',
+        'var tensor=new ort.Tensor("float32",data,[1,1,m.h,m.w]);',
+        'var feeds={};feeds[session.inputNames[0]]=tensor;',
+        'var res=await session.run(feeds);var d=res[Object.keys(res)[0]];',
+        'var C=d.dims[d.dims.length-1],T=d.dims[0],txt="",prev=-1;',
+        'for(var i=0;i<T;i++){var b=i*C,best=0,bv=-Infinity;for(var c=0;c<C;c++){var v=d.data[b+c];if(v>bv){bv=v;best=c;}}if(best!==0&&best!==prev)txt+=cs[best]||"";prev=best;}',
+        'self.postMessage({id:m.id,ok:true,text:txt});return;}',
+        '}catch(err){self.postMessage({id:m.id,ok:false,err:String(err&&err.message||err)});}};'
+      ].join('\n');
+
+      var w;
+      try {
+        w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      } catch (e) { reject(new Error('Worker 不可用：' + String(e && e.message || e))); return; }
+
+      var seq = 0, waiting = {};
+      var timer = setTimeout(function () { reject(new Error('Worker 初始化超时（120s）')); }, 120000);
+      w.onerror = function (ev) {
+        clearTimeout(timer);
+        reject(new Error('Worker 出错：' + String((ev && ev.message) || 'unknown')));
+      };
+      w.onmessage = function (ev) {
+        var d = ev.data, cb = waiting[d.id];
+        if (!cb) return;
+        delete waiting[d.id];
+        if (d.ok) cb.resolve(d);
+        else cb.reject(new Error(d.err));
+      };
+      var call = function (msg, transfer) {
+        return new Promise(function (res2, rej2) {
+          var id = ++seq;
+          waiting[id] = { resolve: res2, reject: rej2 };
+          msg.id = id;
+          w.postMessage(msg, transfer || []);
+        });
+      };
+      var ortUrl = URL.createObjectURL(new Blob([ortText], { type: 'text/javascript' }));
+      call({ type: 'init', ortUrl: ortUrl, base: location.origin + '/', mjs: mjsBuf, wasm: wasmBuf, model: modelBuf, charset: charset },
+        [mjsBuf.buffer, wasmBuf.buffer, modelBuf.buffer])
+        .then(function () {
+          clearTimeout(timer);
+          resolve({
+            worker: w,
+            run: function (pixels, width, height) {
+              return call({ type: 'run', pixels: pixels, w: width, h: height }, [pixels.buffer])
+                .then(function (d) { return d.text; });
+            }
+          });
+        }, function (e) { clearTimeout(timer); reject(e); });
+    });
+  }
+
+  async function loadOrtInWorker() {
+    var mjs = toLocalBuffer(await downloadAsset('ortMjs', '运行时胶水'));
+    var wasm = toLocalBuffer(await downloadAsset('ortWasm', '运行时组件'));
+    var model = toLocalBuffer(await getModelBuffer());
+    var charset = await getCharset();
+    ortWorker = await createWorkerRealm(ortCode, mjs, wasm, model, charset);
+    ortLib = { InferenceSession: true };
+    log('已切换到 Worker 干净环境加载运行时');
   }
 
   async function loadOrtInCleanRealm() {
@@ -318,10 +404,24 @@
     var jsBuf = await downloadAsset('ortJs', '推理运行时');
     ortCode = new TextDecoder('utf-8').decode(jsBuf);
 
-    // 页面自带 BigInt polyfill 时记一笔：patchWindowGlobals 会把原生实现临时换上去，
-    // 这里只负责把情况说清楚，不改变加载顺序——页面 realm 能救就别开 iframe。
+    // 当前作用域的 BigInt 不是原生实现时（油猴沙箱、页面被安全软件注入 polyfill），
+    // 优先用 iframe 干净 realm：沙箱对 window 的写入经常"假成功"，打补丁不可靠。
     if (!bigIntTrusted()) {
-      log('检测到页面 BigInt 非原生（安全软件注入），加载期间临时替换为原生实现', 'warn');
+      log('当前作用域 BigInt 非原生，改用隔离环境加载运行时', 'warn');
+      // ① Worker：全局最干净，页面的安全软件注入和沙箱代理都到不了这里
+      try {
+        await loadOrtInWorker();
+        return ortLib;
+      } catch (e) {
+        log('Worker 干净环境不可用：' + String(e && e.message || e).slice(0, 90), 'warn');
+      }
+      // ② 同源 iframe：退而求其次
+      try {
+        await loadOrtInCleanRealm();
+        return ortLib;
+      } catch (e) {
+        log('iframe 干净环境不可用：' + String(e && e.message || e).slice(0, 90), 'warn');
+      }
     }
 
     // 有些油猴沙箱用代理改写全局，Map.prototype.get 找不到键时返回 null 而非 undefined。
@@ -362,6 +462,7 @@
     ];
 
     var errors = [];
+    var cspBlocked = false;
     try {
       for (var i = 0; i < attempts.length; i++) {
         try {
@@ -375,7 +476,11 @@
         } catch (e) {
           var msg = String(e && e.message || e);
           if (/Content Security Policy|unsafe-eval/i.test(msg)) {
-            throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
+            // CSP 挡住动态求值不代表没救：iframe 的 realm 可能被允许，先去试。
+            cspBlocked = true;
+            errors.push(attempts[i].name + ': CSP 禁止动态求值');
+            log('页面 CSP 禁止动态求值，改试 iframe 干净环境', 'warn');
+            break;
           }
           var frames = String(e && e.stack || '').split('\n')
             .filter(function (l) { return /\bat\b/.test(l); })
@@ -396,7 +501,8 @@
         return ortLib;
       } catch (e2) { errors.push('iframe realm: ' + String(e2 && e2.message || e2).slice(0, 90)); }
 
-      throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
+      throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ ') +
+        (cspBlocked ? '（页面 CSP 限制动态求值，可在面板切到「自建服务」）' : ''));
     } catch (e) {
       if (ownedPatch && activeGlobalPatch === savedGlobals) {
         restoreWindowGlobals(savedGlobals);
@@ -565,18 +671,31 @@
       f.addEventListener('load', function () {
         try {
           var iw = f.contentWindow;
-          // about:blank 的 location 是 "about:blank"，ORT 用它当 base 去 new URL()
-          // 会抛 "Failed to construct 'URL': Invalid URL"。同源 iframe 可以把文档地址
-          // 改成真实 URL（不触发导航），base 就正常了。
-          try { iw.history.replaceState(null, '', location.href.split('#')[0] + '#__ca_realm'); } catch (e) {}
-          iw.__caBase = location.origin;
+          // about:blank 的 location 是 "about:blank"，ORT 拿它当 base 去 new URL() 会抛
+          // "Failed to construct 'URL': Invalid base URL"（about:blank 的 origin 序列化成 "null"）。
+          // 这里把主页面的真实 origin 传进去：写一个 <base> 让 document.baseURI 可用，
+          // 再把 realm 的 URL 构造函数包一层，base 无效时退回这个 origin。
+          var realmBase = location.origin;
+          iw.__caBase = realmBase;
+          try {
+            iw.document.open();
+            iw.document.write('<!doctype html><html><head><base href="' + realmBase + '/"></head><body></body></html>');
+            iw.document.close();
+          } catch (e) {}
+          try {
+            iw.eval('(function(){var O=window.URL,FALLBACK=' + JSON.stringify(realmBase + '/') +
+              ';function U(u,b){if(b)try{return new O(u,b);}catch(e){}' +
+              'return new O(u,FALLBACK);}U.prototype=O.prototype;' +
+              'U.createObjectURL=function(x){return O.createObjectURL(x);};' +
+              'U.revokeObjectURL=function(x){return O.revokeObjectURL(x);};window.URL=U;})()');
+          } catch (e) {}
           var realm = { win: iw };
           realm.evalOrt = function (code) {
             return iw.eval('(function(){' + code + ';return typeof ort!=="undefined"?ort:undefined;})()');
           };
           realm.createSession = function (mjsArr, wasmArr, modelArr, useBinary) {
             iw.__in = { mjs: mjsArr, wasm: wasmArr, model: modelArr, useBinary: useBinary };
-            return iw.eval('(async function(){ try { var inn = window.__in; var ort = window.__caOrt; ort.env.wasm.numThreads = 1; ort.env.wasm.simd = true; ort.env.logLevel = "error"; if (inn.useBinary) { ort.env.wasm.wasmBinary = new Uint8Array(inn.wasm); ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})) }; } else { ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})), wasm: URL.createObjectURL(new Blob([inn.wasm], {type:"application/wasm"})) }; } var model = new Uint8Array(inn.model); var session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }); window.__caSession = session; return { inputNames: session.inputNames }; } catch (e) { throw new Error("realmSession: " + (e && e.message) + " | " + String(e && e.stack || "").split("\\n").slice(0, 4).join(" ~ ")); } })()'); }; realm.run = function (pixels, width, height, charset) { iw.__caPixels = pixels; iw.__caH = height; iw.__caW = width; iw.__caCharset = charset; return iw.eval('(async function(){ var ort = window.__caOrt; var session = window.__caSession; var data = new Float32Array(window.__caPixels); var dims = [1, 1, window.__caH, window.__caW]; var tensor = new ort.Tensor("float32", data, dims); var feeds = {}; feeds[session.inputNames[0]] = tensor; var res = await session.run(feeds); var d = res[Object.keys(res)[0]]; var charset = window.__caCharset; var T = d.dims[0], C = d.dims[d.dims.length - 1]; var text = ""; var prev = -1; for (var t = 0; t < T; t++) { var b = t * C, best = 0, bv = -Infinity; for (var c = 0; c < C; c++) { var v = d.data[b + c]; if (v > bv) { bv = v; best = c; } } if (best !== 0 && best !== prev) text += charset[best] || ""; prev = best; } return text; })()');
+            return iw.eval('(async function(){ try { var inn = window.__in; var ort = window.__caOrt; ort.env.wasm.numThreads = 1; ort.env.wasm.simd = true; ort.env.logLevel = "error"; if (inn.useBinary) { ort.env.wasm.wasmBinary = new Uint8Array(inn.wasm); ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})) }; } else { ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})), wasm: URL.createObjectURL(new Blob([inn.wasm], {type:"application/wasm"})) }; } var model = new Uint8Array(inn.model); var session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }); window.__caSession = session; return { inputNames: session.inputNames }; } catch (e) { throw new Error("realmSession: " + (e && e.message) + " | " + String(e && e.stack || "").split("\\n").slice(0, 4).join(" ~ ")); } })()'); }; realm.run = function (pixels, width, height, charset) { iw.__caPixels = pixels; iw.__caH = height; iw.__caW = width; iw.__caCharset = charset; return iw.eval('(async function(){ try { var ort = window.__caOrt; var session = window.__caSession; var src = window.__caPixels; var data = new Float32Array(src); if (!(data instanceof Float32Array)) throw new Error("pixels 不是本地 Float32Array: " + Object.prototype.toString.call(src) + " len=" + (src && src.length)); var dims = [1, 1, window.__caH, window.__caW]; var tensor = new ort.Tensor("float32", data, dims); var feeds = {}; feeds[session.inputNames[0]] = tensor; var res = await session.run(feeds); var d = res[Object.keys(res)[0]]; var charset = window.__caCharset; var T = d.dims[0], C = d.dims[d.dims.length - 1]; var text = ""; var prev = -1; for (var t = 0; t < T; t++) { var b = t * C, best = 0, bv = -Infinity; for (var c = 0; c < C; c++) { var v = d.data[b + c]; if (v > bv) { bv = v; best = c; } } if (best !== 0 && best !== prev) text += charset[best] || ""; prev = best; } return text; } catch (e) { throw new Error("realmRun: " + (e && e.message)); } })()');
           };
           resolve(realm);
         } catch (e) { reject(e); }
@@ -664,6 +783,10 @@
       var release = beginSafeGlobals();
       try {
         var ort = ortLib || await loadOrt();
+        if (ortWorker) {
+          cache.session = { worker: true };
+          return cache.session;
+        }
         if (ortRealm) {
           var realms = await createSessionInRealm();
           cache.session = realms;
@@ -743,11 +866,15 @@
     try {
       var charset = await getCharset();
       var t = preprocessToTensor(canvasOrImg);
+      // 先建会话再判路径：loadOrt 可能把运行时切到 iframe realm，
+      // 这时候用页面侧构造 tensor 会跨 realm，ORT 直接拒绝。
+      var session = await getSession();
+      if (ortWorker) {
+        return await ortWorker.run(t.data, t.shape[3], t.shape[2]);
+      }
       if (ortRealm) {
-        await getSession();
         return await ortRealm.run(t.data, t.shape[3], t.shape[2], charset);
       }
-      var session = await getSession();
       var ort = ortLib;
       var feeds = {};
       feeds[session.inputNames[0]] = new ort.Tensor('float32', t.data, t.shape);

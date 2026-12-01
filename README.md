@@ -207,6 +207,8 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检
 
 3.1.0 修的是一个更像"正常页面"的坑：**安全软件会把 `BigInt` 换成 polyfill**（实测卡巴斯基网页防护注入 `me.kis.v2.scr.kaspersky-labs.com/main.js`）。这种实现 `typeof BigInt === 'function'`，但 `BigInt(1)` 返回的不是 `bigint` 原始值，ORT 做 int64 转换时报 `Cannot convert undefined to a BigInt`——原来的检测只看 `typeof`，完全发现不了。现在按**语义**校验（`typeof BigInt(1) === 'bigint'`），不合格就临时换成同源 iframe 里的原生实现，识别结束立刻还原页面自己的。实测安庆市统一身份认证中心 `http://59.203.212.242:8001/authenticate/login` 从"识别失败"变成 2.1 秒填对。
 
+3.2.0 把"干净环境"做到了 Worker 级：iframe 的全局仍可能被安全软件的页面注入脚本污染（实测：注入脚本会跟着进 about:blank 子框架），Worker 没有 DOM，内容脚本注入不进来。现在的识别路径是四段：页面内 new Function → script 标签 → **Worker 干净环境** → iframe 干净环境，前一段失败自动换下一段，每段的失败原因都写进面板日志。
+
 2.7.0 又补了同类问题：有些沙箱还会遮蔽 `BigInt` 等全局构造器，onnxruntime 用它做 int64 转换，缺失时报 `Cannot convert undefined to a BigInt`。现在会把探测到的全局构造器按形参注入求值过程，缺哪个补哪个。自检日志里会写 `全局构造器：齐全/缺失 xxx`。
 
 **报「无法校验下载内容（crypto.subtle 不可用）」**：HTTP 页面下浏览器不提供 WebCrypto。2.9.0 内置了纯 JS SHA-256，校验不再依赖 crypto.subtle，非安全上下文也能完成识别（校验语义不变：哈希不匹配照样拒绝）。若升级后仍报此错，说明装的还是旧版。
