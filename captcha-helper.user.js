@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.2.0
+// @version      3.2.1
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -36,7 +36,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.2.0';
+  var VERSION = '3.2.1';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -299,11 +299,46 @@
   // 页面经常会用 polyfill 覆盖 BigInt：typeof 是 function，但语义不是原生的。
   // ORT 拿它做 int64 转换会报 "Cannot convert undefined to a BigInt"，
   // 而且这种覆盖对新 Function / script 标签两种求值方式都生效，页面 realm 里补不干净。
-  function bigIntTrusted() {
+  // 在"页面世界"里判断 BigInt 是不是原生的。
+  // 油猴脚本跑在沙箱里，window 往往是个代理，读到的未必是页面真实的值；
+  // 而 ORT 的胶水模块经 blob URL 动态 import 后正是跑在页面世界，
+  // 所以必须用 <script> 标签在页面上下文里问一句，结果写回 DOM 再读出来。
+  function pageBigIntOk() {
     try {
-      if (typeof BigInt !== 'function') return false;
-      return typeof BigInt(1) === 'bigint';
-    } catch (e) { return false; }
+      var host = document.head || document.documentElement;
+      if (!host) return null;
+      var marker = document.createElement('span');
+      marker.setAttribute('data-ca-bigint', '?');
+      marker.style.display = 'none';
+      host.appendChild(marker);
+      var s = document.createElement('script');
+      s.textContent = 'try{var e=document.currentScript;e.parentNode.setAttribute("data-ca-bigint",(typeof BigInt==="function"&&typeof BigInt(1)==="bigint")?"1":"0");}catch(x){}';
+      host.appendChild(s);
+      s.remove();
+      var v = marker.getAttribute('data-ca-bigint');
+      marker.remove();
+      if (v === '1') return true;
+      if (v === '0') return false;
+    } catch (e) {}
+    return null;
+  }
+
+  function bigIntTrusted() {
+    // 页面世界说了算；问不出来（CSP 挡内联脚本等）时：
+    // 脚本管理器里优先保守走隔离环境——沙箱的 window 是代理，读到的值不可信。
+    var page = pageBigIntOk();
+    if (page === false) return false;
+    if (page === null && typeof GM_info !== 'undefined') return false;
+    var probes = [];
+    try { probes.push(BigInt); } catch (e) {}
+    try { if (typeof window !== 'undefined') probes.push(window.BigInt); } catch (e) {}
+    if (!probes.length) return page === true;
+    for (var i = 0; i < probes.length; i++) {
+      var fn = probes[i];
+      if (typeof fn !== 'function') return false;
+      try { if (typeof fn(1) !== 'bigint') return false; } catch (e) { return false; }
+    }
+    return true;
   }
 
   // Worker 版干净 realm：用 classic worker + importScripts 加载 ORT。
@@ -407,7 +442,7 @@
     // 当前作用域的 BigInt 不是原生实现时（油猴沙箱、页面被安全软件注入 polyfill），
     // 优先用 iframe 干净 realm：沙箱对 window 的写入经常"假成功"，打补丁不可靠。
     if (!bigIntTrusted()) {
-      log('当前作用域 BigInt 非原生，改用隔离环境加载运行时', 'warn');
+      log('BigInt 非原生（页面注入），改用隔离环境加载运行时', 'warn');
       // ① Worker：全局最干净，页面的安全软件注入和沙箱代理都到不了这里
       try {
         await loadOrtInWorker();
@@ -1365,9 +1400,11 @@
     ['BigInt', 'BigInt64Array', 'BigUint64Array', 'Set', 'Promise', 'Uint8Array', 'Float32Array', 'ArrayBuffer'].forEach(function (n) {
       try { if (typeof eval(n) !== 'function') missing.push(n); } catch (e) { missing.push(n); }
     });
-    log('全局构造器：' + (missing.length ? '缺失 ' + missing.join(',') : '齐全'));
-    if (!bigIntTrusted()) {
-      log('BigInt 被页面替换成非原生实现（安全软件注入常见），识别时会临时换回原生，结束后还原。', 'warn');
+    var bigintOk = bigIntTrusted();
+    log('全局构造器：' + (missing.length ? '缺失 ' + missing.join(',') : '齐全') +
+      (bigintOk ? '' : '（BigInt 非原生）'));
+    if (!bigintOk) {
+      log('BigInt 非原生（安全软件注入常见）：推理会走 Worker / iframe 隔离环境。', 'warn');
     }
 
     var cachedModel = gmGet(MODEL_CACHE_KEY + '_model', '');
