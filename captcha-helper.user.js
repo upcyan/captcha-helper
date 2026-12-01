@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.0.0
+// @version      3.1.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -36,7 +36,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.0.0';
+  var VERSION = '3.1.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -287,11 +287,43 @@
   // 而油猴沙箱与页面是两个 JS 世界，window 甚至不是同一个对象。
   // 所以不要指望全局变量，把模块包进函数、显式取回它的返回值。
   var ortLib = null;
+  // 非空表示整个 ORT 生命周期都在同源 iframe 的干净 realm 里跑，
+  // 页面自己的全局（BigInt/Map 的 polyfill）碰不到它。
+  var ortRealm = null;
+  // 当前生效的全局补丁（还原表）；非空表示页面全局已被临时换成原生实现。
+  var activeGlobalPatch = null;
+
+  // 页面经常会用 polyfill 覆盖 BigInt：typeof 是 function，但语义不是原生的。
+  // ORT 拿它做 int64 转换会报 "Cannot convert undefined to a BigInt"，
+  // 而且这种覆盖对新 Function / script 标签两种求值方式都生效，页面 realm 里补不干净。
+  function bigIntTrusted() {
+    try {
+      if (typeof BigInt !== 'function') return false;
+      return typeof BigInt(1) === 'bigint';
+    } catch (e) { return false; }
+  }
+
+  async function loadOrtInCleanRealm() {
+    var realm = await createCleanRealm();
+    var lib = await realm.evalOrt(ortCode);
+    if (!lib || !lib.InferenceSession) throw new Error('realm 未返回 InferenceSession');
+    realm.win.__caOrt = lib;
+    ortRealm = realm;
+    ortLib = lib;
+    log('已切换到 iframe 干净环境加载运行时');
+  }
 
   async function loadOrt() {
     if (ortLib) return ortLib;
     var jsBuf = await downloadAsset('ortJs', '推理运行时');
     ortCode = new TextDecoder('utf-8').decode(jsBuf);
+
+    // 页面自带 BigInt polyfill 时记一笔：patchWindowGlobals 会把原生实现临时换上去，
+    // 这里只负责把情况说清楚，不改变加载顺序——页面 realm 能救就别开 iframe。
+    if (!bigIntTrusted()) {
+      log('检测到页面 BigInt 非原生（安全软件注入），加载期间临时替换为原生实现', 'warn');
+    }
+
     // 有些油猴沙箱用代理改写全局，Map.prototype.get 找不到键时返回 null 而非 undefined。
     // onnxruntime 用 `backends.get(name) === void 0` 判断"未注册"，null 会让它误判，
     // 接着读 null.priority 就崩在模块求值阶段——怎么改加载方式都救不回来。
@@ -299,10 +331,15 @@
     var safeMap = getSafeMap();
     var safeGlobals = getSafeGlobals();
     // ORT 的 mjs 胶水通过 blob URL 动态 import，运行在页面全局作用域——
-    // new Function 的形参注入对它无效。沙箱若遮蔽了它需要的全局（实测 BigInt），
-    // 只能在求值前把引用临时放回 window，会话建好后再还原。
-    var savedGlobals = patchWindowGlobals(safeGlobals);
-    restoreWindowGlobalsLater(savedGlobals);
+    // new Function 的形参注入对它无效，只能在求值期间把引用临时放回 window。
+    // 补丁由调用方（recognizeLocally / getSession）持有，覆盖到推理结束才还原。
+    var ownedPatch = !activeGlobalPatch;
+    var savedGlobals = activeGlobalPatch || patchWindowGlobals(safeGlobals);
+    activeGlobalPatch = savedGlobals;
+    // 兜底：调用方异常退出没还原时，5 分钟后强制还原，别把页面全局一直改着。
+    setTimeout(function () {
+      if (activeGlobalPatch === savedGlobals) { restoreWindowGlobals(savedGlobals); activeGlobalPatch = null; }
+    }, 300000);
 
     // 求值方式也备两条：new Function 在部分扩展沙箱里会被拦截或行为异常，
     // 退回 script 标签（脚本在页面上下文执行，全局可见）。
@@ -348,24 +385,23 @@
           if (frames.length) detail += ' <' + frames.join(' ↑ ') + '>';
           errors.push(detail);
           lastDiag = detail;
+          log('运行时加载失败（' + attempts[i].name + '）：' + msg.slice(0, 90), 'warn');
         }
       }
-      throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
       // 两种求值方式都失败：多半是沙箱代理改写了全局原语（Map.get 返回 null、
       // BigInt 遮蔽等）。退路：同源 iframe 的干净 realm——ORT 全生命周期在 iframe 里
       // 执行，主页面沙箱代理碰不到它的全局。
       try {
-        var realm = await createCleanRealm();
-        var lib = await realm.evalOrt(ortCode);
-        if (lib && lib.InferenceSession) {
-          ortLib = lib;
-          ortRealm = realm;
-          log('已切换到 iframe 干净环境加载运行时');
-          return ortLib;
-        }
+        await loadOrtInCleanRealm();
+        return ortLib;
       } catch (e2) { errors.push('iframe realm: ' + String(e2 && e2.message || e2).slice(0, 90)); }
+
+      throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
     } catch (e) {
-      restoreWindowGlobals(savedGlobals);
+      if (ownedPatch && activeGlobalPatch === savedGlobals) {
+        restoreWindowGlobals(savedGlobals);
+        activeGlobalPatch = null;
+      }
       throw e;
     }
   }
@@ -383,30 +419,36 @@
     return out;
   }
 
+  // 判定一个全局构造器能不能给 ORT 用。
+  // 页面经常被安全软件（实测卡巴斯基网页防护）注入 polyfill：typeof 是 function，
+  // 但 BigInt(1) 返回的不是 bigint 原始值，ORT 做 int64 转换时就报
+  // "Cannot convert undefined to a BigInt"。所以不能只看 typeof。
+  function trustedGlobal(name, val) {
+    if (typeof val !== 'function') return false;
+    if (name === 'BigInt') {
+      try { return typeof val(1) === 'bigint'; } catch (e) { return false; }
+    }
+    return true;
+  }
+
   // 油猴沙箱可能遮蔽部分全局构造器（实测 BigInt 取不到），
   // onnxruntime 内部会用它做 int64 转换，缺失时报 "Cannot convert undefined to a BigInt"。
-  // 这里从页面全局取一份可信的引用，传给求值过程兜底。
+  // 这里取一份可信的引用：先看当前作用域，再看 window，最后从同源 iframe 里取原生实现。
   function getSafeGlobals() {
     var g = {};
-    var candidates = {
-      BigInt: 'function',
-      BigInt64Array: 'function',
-      BigUint64Array: 'function',
-      Map: 'function',
-      Set: 'function',
-      Promise: 'function',
-      Uint8Array: 'function',
-      Float32Array: 'function',
-      ArrayBuffer: 'function'
-    };
+    var candidates = [
+      'BigInt', 'BigInt64Array', 'BigUint64Array', 'Map', 'Set',
+      'Promise', 'Uint8Array', 'Float32Array', 'ArrayBuffer'
+    ];
     var host = null;
     try { host = window; } catch (e) {}
-    for (var name in candidates) {
+    for (var i = 0; i < candidates.length; i++) {
+      var name = candidates[i];
       var val = null;
       try { val = eval(name); } catch (e) { val = null; }
-      if (typeof val === 'function') { g[name] = val; continue; }
+      if (trustedGlobal(name, val)) { g[name] = val; continue; }
       try {
-        if (host && typeof host[name] === 'function') { g[name] = host[name]; continue; }
+        if (host && trustedGlobal(name, host[name])) { g[name] = host[name]; continue; }
       } catch (e) {}
       // 最后从 iframe 里取一份干净的
       try {
@@ -415,40 +457,54 @@
         (document.body || document.documentElement).appendChild(f);
         var fv = f.contentWindow[name];
         f.remove();
-        if (typeof fv === 'function') g[name] = fv;
+        if (trustedGlobal(name, fv)) g[name] = fv;
       } catch (e) {}
     }
     return g;
   }
 
-  // 把页面上缺失/被遮蔽的全局临时补回 window，供 blob URL 动态 import 的
-  // ORT 胶水模块使用；返回还原表，加载完成后由 restoreWindowGlobals 恢复。
+  // 把页面上的假货/缺失全局临时补回 window，供 blob URL 动态 import 的
+  // ORT 胶水模块使用；返回还原表，识别结束后由 restoreWindowGlobals 恢复。
+  // 只替换语义不对的项（例如卡巴斯基的 BigInt polyfill），页面自己的合规实现不动。
   function patchWindowGlobals(safeGlobals) {
     var patched = {};
     for (var name in safeGlobals) {
       var v = safeGlobals[name];
       if (!v) continue;
-      var present = false;
-      try { present = typeof window[name] === 'function'; } catch (e) {}
-      if (!present) {
-        try { window[name] = v; patched[name] = true; } catch (e) {}
-      }
+      var cur = null;
+      try { cur = window[name]; } catch (e) {}
+      if (cur === v || trustedGlobal(name, cur)) continue;
+      var rec = { had: false, orig: cur };
+      try { rec.had = Object.prototype.hasOwnProperty.call(window, name); } catch (e) {}
+      try {
+        window[name] = v;
+        if (window[name] === v) patched[name] = rec;
+      } catch (e) {}
     }
     return patched;
   }
 
-  // 还原不跟随 loadOrt 的 finally：会话创建（乃至首次推理回调）仍需要这些全局。
-  // 延迟到所有 loadOrt 使用方结束（会话缓存命中或全部策略失败）后执行。
+  // 还原成页面原来的实现：原本没有的删掉，原本有的写回。
   function restoreWindowGlobals(patched) {
     for (var name in patched) {
-      try { delete window[name]; } catch (e) {}
+      try {
+        if (patched[name].had) window[name] = patched[name].orig;
+        else delete window[name];
+      } catch (e) {}
     }
   }
 
-  function restoreWindowGlobalsLater(patched) {
-    // 会话成功后下一轮宏任务还原；失败也还原（由 getSession 的错误路径覆盖）。
-    setTimeout(function () { restoreWindowGlobals(patched); }, 30000);
+  // 补丁要覆盖「建会话 + 推理」全程：模型下载可能几十秒，中途还原会让
+  // blob 里的 ORT 胶水重新拿到页面那份假 BigInt。识别结束统一还原。
+  function beginSafeGlobals() {
+    if (activeGlobalPatch) return function () {};
+    activeGlobalPatch = patchWindowGlobals(getSafeGlobals());
+    return function () {
+      restoreWindowGlobals(activeGlobalPatch);
+      activeGlobalPatch = null;
+    };
   }
+
 
   // 探测当前 Map 是否守规矩：get 找不到键应返回 undefined。
   // 不守规矩时给一个数组实现的等价物，语义按规范来。
@@ -509,6 +565,10 @@
       f.addEventListener('load', function () {
         try {
           var iw = f.contentWindow;
+          // about:blank 的 location 是 "about:blank"，ORT 用它当 base 去 new URL()
+          // 会抛 "Failed to construct 'URL': Invalid URL"。同源 iframe 可以把文档地址
+          // 改成真实 URL（不触发导航），base 就正常了。
+          try { iw.history.replaceState(null, '', location.href.split('#')[0] + '#__ca_realm'); } catch (e) {}
           iw.__caBase = location.origin;
           var realm = { win: iw };
           realm.evalOrt = function (code) {
@@ -516,7 +576,7 @@
           };
           realm.createSession = function (mjsArr, wasmArr, modelArr, useBinary) {
             iw.__in = { mjs: mjsArr, wasm: wasmArr, model: modelArr, useBinary: useBinary };
-            return iw.eval('(async function(){ var inn = window.__in; var ort = window.__caOrt; ort.env.wasm.numThreads = 1; ort.env.wasm.simd = true; ort.env.logLevel = "error"; if (inn.useBinary) { ort.env.wasm.wasmBinary = new Uint8Array(inn.wasm); ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})) }; } else { ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})), wasm: URL.createObjectURL(new Blob([inn.wasm], {type:"application/wasm"})) }; } var model = new Uint8Array(inn.model); var session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }); window.__caSession = session; return { inputNames: session.inputNames }; })()'); }; realm.run = function (pixels, width, height, charset) { iw.__caPixels = pixels; iw.__caH = height; iw.__caW = width; iw.__caCharset = charset; return iw.eval('(async function(){ var ort = window.__caOrt; var session = window.__caSession; var data = new Float32Array(window.__caPixels); var dims = [1, 1, window.__caH, window.__caW]; var tensor = new ort.Tensor("float32", data, dims); var feeds = {}; feeds[session.inputNames[0]] = tensor; var res = await session.run(feeds); var d = res[Object.keys(res)[0]]; var charset = window.__caCharset; var T = d.dims[0], C = d.dims[d.dims.length - 1]; var text = ""; var prev = -1; for (var t = 0; t < T; t++) { var b = t * C, best = 0, bv = -Infinity; for (var c = 0; c < C; c++) { var v = d.data[b + c]; if (v > bv) { bv = v; best = c; } } if (best !== 0 && best !== prev) text += charset[best] || ""; prev = best; } return text; })()');
+            return iw.eval('(async function(){ try { var inn = window.__in; var ort = window.__caOrt; ort.env.wasm.numThreads = 1; ort.env.wasm.simd = true; ort.env.logLevel = "error"; if (inn.useBinary) { ort.env.wasm.wasmBinary = new Uint8Array(inn.wasm); ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})) }; } else { ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})), wasm: URL.createObjectURL(new Blob([inn.wasm], {type:"application/wasm"})) }; } var model = new Uint8Array(inn.model); var session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }); window.__caSession = session; return { inputNames: session.inputNames }; } catch (e) { throw new Error("realmSession: " + (e && e.message) + " | " + String(e && e.stack || "").split("\\n").slice(0, 4).join(" ~ ")); } })()'); }; realm.run = function (pixels, width, height, charset) { iw.__caPixels = pixels; iw.__caH = height; iw.__caW = width; iw.__caCharset = charset; return iw.eval('(async function(){ var ort = window.__caOrt; var session = window.__caSession; var data = new Float32Array(window.__caPixels); var dims = [1, 1, window.__caH, window.__caW]; var tensor = new ort.Tensor("float32", data, dims); var feeds = {}; feeds[session.inputNames[0]] = tensor; var res = await session.run(feeds); var d = res[Object.keys(res)[0]]; var charset = window.__caCharset; var T = d.dims[0], C = d.dims[d.dims.length - 1]; var text = ""; var prev = -1; for (var t = 0; t < T; t++) { var b = t * C, best = 0, bv = -Infinity; for (var c = 0; c < C; c++) { var v = d.data[b + c]; if (v > bv) { bv = v; best = c; } } if (best !== 0 && best !== prev) text += charset[best] || ""; prev = best; } return text; })()');
           };
           resolve(realm);
         } catch (e) { reject(e); }
@@ -586,26 +646,45 @@
     };
   }
 
+  // 在 iframe 干净 realm 里建会话：三个二进制都传过去，wasm 走 wasmBinary 避免再发请求。
+  async function createSessionInRealm() {
+    var mjs = toLocalBuffer(await downloadAsset('ortMjs', '运行时胶水'));
+    var wasm = toLocalBuffer(await downloadAsset('ortWasm', '运行时组件'));
+    var model = toLocalBuffer(await getModelBuffer());
+    var info = await ortRealm.createSession(mjs, wasm, model, true);
+    log('运行时加载成功（方式：iframe 干净环境）');
+    return { realm: true, inputNames: (info && info.inputNames) || [] };
+  }
+
   async function getSession() {
     if (cache.session) return cache.session;
     if (cache.ortLoading) return cache.ortLoading;
     cache.ortLoading = (async function () {
-      var ort = ortLib || await loadOrt();
-      var strategies = ['blob', 'binary', 'dataurl', 'mirror'];
-      var failures = [];
-      for (var i = 0; i < strategies.length; i++) {
-        try {
-          var s = await createSessionWith(ort, strategies[i]);
-          if (i > 0) log('运行时加载成功（方式：' + strategies[i] + '）');
-          cache.session = s;
-          return s;
-        } catch (e) {
-          var msg = String(e && e.message || e);
-          failures.push(strategies[i] + ': ' + msg.slice(0, 80));
-          log('加载方式 ' + strategies[i] + ' 失败：' + msg.slice(0, 60), 'warn');
+      // 建会话期间页面的假全局必须被换掉；识别调用已经持有补丁时这里只是空操作。
+      var release = beginSafeGlobals();
+      try {
+        var ort = ortLib || await loadOrt();
+        if (ortRealm) {
+          var realms = await createSessionInRealm();
+          cache.session = realms;
+          return realms;
         }
-      }
-      throw new Error('所有加载方式都失败 —— ' + failures.join(' ｜ '));
+        var strategies = ['blob', 'binary', 'dataurl', 'mirror'];
+        var failures = [];
+        for (var i = 0; i < strategies.length; i++) {
+          try {
+            var s = await createSessionWith(ort, strategies[i]);
+            if (i > 0) log('运行时加载成功（方式：' + strategies[i] + '）');
+            cache.session = s;
+            return s;
+          } catch (e) {
+            var msg = String(e && e.message || e);
+            failures.push(strategies[i] + ': ' + msg.slice(0, 80));
+            log('加载方式 ' + strategies[i] + ' 失败：' + msg.slice(0, 60), 'warn');
+          }
+        }
+        throw new Error('所有加载方式都失败 —— ' + failures.join(' ｜ '));
+      } finally { release(); }
     })();
     try { return await cache.ortLoading; }
     finally { cache.ortLoading = null; }
@@ -659,16 +738,24 @@
   }
 
   async function recognizeLocally(canvasOrImg) {
-    var session = await getSession();
-    var charset = await getCharset();
-    var t = preprocessToTensor(canvasOrImg);
-    var ort = ortLib;
-    var feeds = {};
-    feeds[session.inputNames[0]] = new ort.Tensor('float32', t.data, t.shape);
-    var res = await session.run(feeds);
-    var key = Object.keys(res)[0];
-    var out = res[key];
-    return ctcDecode(out.data, out.dims, charset);
+    // 补丁覆盖建会话 + 推理全程，结束后立刻还原页面原来的全局。
+    var release = beginSafeGlobals();
+    try {
+      var charset = await getCharset();
+      var t = preprocessToTensor(canvasOrImg);
+      if (ortRealm) {
+        await getSession();
+        return await ortRealm.run(t.data, t.shape[3], t.shape[2], charset);
+      }
+      var session = await getSession();
+      var ort = ortLib;
+      var feeds = {};
+      feeds[session.inputNames[0]] = new ort.Tensor('float32', t.data, t.shape);
+      var res = await session.run(feeds);
+      var key = Object.keys(res)[0];
+      var out = res[key];
+      return ctcDecode(out.data, out.dims, charset);
+    } finally { release(); }
   }
 
   // ---------- 识别媒体（img / canvas） ----------
@@ -1152,6 +1239,9 @@
       try { if (typeof eval(n) !== 'function') missing.push(n); } catch (e) { missing.push(n); }
     });
     log('全局构造器：' + (missing.length ? '缺失 ' + missing.join(',') : '齐全'));
+    if (!bigIntTrusted()) {
+      log('BigInt 被页面替换成非原生实现（安全软件注入常见），识别时会临时换回原生，结束后还原。', 'warn');
+    }
 
     var cachedModel = gmGet(MODEL_CACHE_KEY + '_model', '');
     log('已缓存模型：' + (cachedModel ? '是（' + Math.round(cachedModel.length * 3 / 4 / 1048576) + ' MB）' : '否'));

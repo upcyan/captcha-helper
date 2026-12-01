@@ -25,3 +25,10 @@ Thumbs.db
 .vscode/
 # 工作区记忆（本机）
 .workbuddy/
+
+# Edge 验收临时产物
+.edge-ext/
+.edge-profile/
+test/artifacts/
+.edge-ext-live/
+.edge-profile-live/
