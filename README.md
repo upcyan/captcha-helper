@@ -193,19 +193,10 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检
 
 **打开页面就卡死（v2.7.x）**：2.7.x 启用后会自动扫描验证码并加载模型，在受限沙箱里把页面拖到无响应。2.8.0 起**完全没有自动执行**：识别只在点「立即识别」或油猴菜单时发生。
 
-**面板报 `Cannot read properties of null (reading 'priority')` 或卡在下载**：2.3.0 起不再只有一条加载路径。脚本会依次尝试 blob / wasmBinary / data-URL / 镜像直连四种方式，哪种能跑就用哪种，失败的方式会记进面板日志。
+**面板报 BigInt、运行时或 CSP 错误**：浏览器内模式可能与当前环境不兼容。脚本不再改写页面全局变量，不注入运行时代码标签，也不创建 iframe 回退。遇到错误时请停用该站点上的脚本，手动输入验证码。
 
-如果仍然失败，点面板里的 **「运行诊断」**，它会把浏览器环境、运行时版本、每种加载方式的真实错误全打出来。把那段日志发出去就能定位，不用自己开控制台找堆栈。
+**运行诊断**只检查环境与缓存状态，不下载资源、不执行远程代码、不创建模型会话。
 
-2.6.0 修掉了一个更隐蔽的坑：某些油猴沙箱会代理全局对象，把 `Map.prototype.get` 在「找不到键」时返回 `null` 而不是 `undefined`。onnxruntime 用 `backends.get(name) === void 0` 判断未注册，`null` 会让它误判，接着读 `null.priority` 直接崩在模块求值阶段——这种情况下改多少种加载方式都没用。
-
-脚本现在求值前先探测 `Map` 是否守规矩，不守就注入一个按规范实现的替代品。
-
-2.7.0 又补了同类问题：沙箱遮蔽 `BigInt` 时 onnxruntime 报 `Cannot convert undefined to a BigInt`。但它的胶水模块经 blob URL 动态 import 运行在页面全局——**往 window 写引用的补丁在可写被拦截的代理下完全失效**（实测：set 假成功、读回仍是 undefined）。
-
-3.0.0 的最终方案：同源 iframe 就是一个沙箱碰不到的干净 realm。所有策略失败时，ORT 的求值、wasm 加载、会话创建、推理**全部迁入 iframe**，主页面只传像素数组、收回文本。识别路径变成三级：new Function → script 标签 → iframe 干净环境。
-
-2.7.0 又补了同类问题：有些沙箱还会遮蔽 `BigInt` 等全局构造器，onnxruntime 用它做 int64 转换，缺失时报 `Cannot convert undefined to a BigInt`。现在会把探测到的全局构造器按形参注入求值过程，缺哪个补哪个。自检日志里会写 `全局构造器：齐全/缺失 xxx`。
 
 **报「无法校验下载内容（crypto.subtle 不可用）」**：HTTP 页面下浏览器不提供 WebCrypto。2.9.0 内置了纯 JS SHA-256，校验不再依赖 crypto.subtle，非安全上下文也能完成识别（校验语义不变：哈希不匹配照样拒绝）。若升级后仍报此错，说明装的还是旧版。
 

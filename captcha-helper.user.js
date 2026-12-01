@@ -291,87 +291,21 @@
   async function loadOrt() {
     if (ortLib) return ortLib;
     var jsBuf = await downloadAsset('ortJs', '推理运行时');
-    ortCode = new TextDecoder('utf-8').decode(jsBuf);
-    // 有些油猴沙箱用代理改写全局，Map.prototype.get 找不到键时返回 null 而非 undefined。
-    // onnxruntime 用 `backends.get(name) === void 0` 判断"未注册"，null 会让它误判，
-    // 接着读 null.priority 就崩在模块求值阶段——怎么改加载方式都救不回来。
-    // 所以求值前先探测，异常就注入一个行为合规的 Map。
-    var safeMap = getSafeMap();
-    var safeGlobals = getSafeGlobals();
-    // ORT 的 mjs 胶水通过 blob URL 动态 import，运行在页面全局作用域——
-    // new Function 的形参注入对它无效。沙箱若遮蔽了它需要的全局（实测 BigInt），
-    // 只能在求值前把引用临时放回 window，会话建好后再还原。
-    var savedGlobals = patchWindowGlobals(safeGlobals);
-    restoreWindowGlobalsLater(savedGlobals);
-
-    // 求值方式也备两条：new Function 在部分扩展沙箱里会被拦截或行为异常，
-    // 退回 script 标签（脚本在页面上下文执行，全局可见）。
-    var attempts = [
-      { name: 'new Function', run: function () {
-        // 只注入"确认存在"的构造器。传 undefined 形参比不传更糟：
-        // 形参会在函数作用域里遮蔽全局，把"继承正常全局"这条路也堵死。
-        var names = [], args = [];
-        for (var n in safeGlobals) {
-          if (n === 'Map') { names.push('Map'); args.push(safeMap); continue; }
-          names.push(n); args.push(safeGlobals[n]);
-        }
-        var factory = new Function(names.join(','),
-          ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
-        return factory.apply(null, args);
-      } },
-      { name: 'script 标签', run: function () {
-        return injectScriptSync(ortCode);
-      } }
-    ];
-
-    var errors = [];
+    var ortCode = new TextDecoder('utf-8').decode(jsBuf);
+    var lib;
     try {
-      for (var i = 0; i < attempts.length; i++) {
-        try {
-          var lib = attempts[i].run();
-          if (lib && lib.InferenceSession) {
-            ortLib = lib;
-            if (i > 0) log('运行时通过「' + attempts[i].name + '」加载成功');
-            return ortLib;
-          }
-          errors.push(attempts[i].name + ': 未返回 InferenceSession');
-        } catch (e) {
-          var msg = String(e && e.message || e);
-          if (/Content Security Policy|unsafe-eval/i.test(msg)) {
-            throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用，请在面板切到「自建服务」');
-          }
-          var frames = String(e && e.stack || '').split('\n')
-            .filter(function (l) { return /\bat\b/.test(l); })
-            .slice(0, 3)
-            .map(function (l) { return l.trim().replace(/^at\s+/, '').slice(0, 100); });
-          var detail = attempts[i].name + ': ' + msg.slice(0, 90);
-          if (frames.length) detail += ' <' + frames.join(' ↑ ') + '>';
-          errors.push(detail);
-          lastDiag = detail;
-        }
-      }
-      throw new Error('推理运行时加载失败 —— ' + errors.join(' ｜ '));
-      // 两种求值方式都失败：多半是沙箱代理改写了全局原语（Map.get 返回 null、
-      // BigInt 遮蔽等）。退路：同源 iframe 的干净 realm——ORT 全生命周期在 iframe 里
-      // 执行，主页面沙箱代理碰不到它的全局。
-      try {
-        var realm = await createCleanRealm();
-        var lib = await realm.evalOrt(ortCode);
-        if (lib && lib.InferenceSession) {
-          ortLib = lib;
-          ortRealm = realm;
-          log('已切换到 iframe 干净环境加载运行时');
-          return ortLib;
-        }
-      } catch (e2) { errors.push('iframe realm: ' + String(e2 && e2.message || e2).slice(0, 90)); }
+      var factory = new Function('Map', ortCode + '\n;return typeof ort !== "undefined" ? ort : undefined;');
+      lib = factory(getSafeMap());
     } catch (e) {
-      restoreWindowGlobals(savedGlobals);
+      if (/Content Security Policy|unsafe-eval/i.test(String(e && e.message || e))) {
+        throw new Error('该页面 CSP 禁止动态求值，浏览器内模式不可用');
+      }
       throw e;
     }
+    if (!lib || !lib.InferenceSession) throw new Error('推理运行时加载失败：未返回 InferenceSession');
+    ortLib = lib;
+    return ortLib;
   }
-
-  var ortCode = null;
-  var lastDiag = '';
 
   // wasm 运行时的 .wasm 文件必须能被 ORT 取到，这里把下载好的字节注入成 blob URL。
   // 油猴沙箱与页面的 ArrayBuffer 属于不同 realm，ORT 会以 "must be 'path' or 'buffer'"
@@ -381,73 +315,6 @@
     var out = new Uint8Array(src.length);
     out.set(src);
     return out;
-  }
-
-  // 油猴沙箱可能遮蔽部分全局构造器（实测 BigInt 取不到），
-  // onnxruntime 内部会用它做 int64 转换，缺失时报 "Cannot convert undefined to a BigInt"。
-  // 这里从页面全局取一份可信的引用，传给求值过程兜底。
-  function getSafeGlobals() {
-    var g = {};
-    var candidates = {
-      BigInt: 'function',
-      BigInt64Array: 'function',
-      BigUint64Array: 'function',
-      Map: 'function',
-      Set: 'function',
-      Promise: 'function',
-      Uint8Array: 'function',
-      Float32Array: 'function',
-      ArrayBuffer: 'function'
-    };
-    var host = null;
-    try { host = window; } catch (e) {}
-    for (var name in candidates) {
-      var val = null;
-      try { val = eval(name); } catch (e) { val = null; }
-      if (typeof val === 'function') { g[name] = val; continue; }
-      try {
-        if (host && typeof host[name] === 'function') { g[name] = host[name]; continue; }
-      } catch (e) {}
-      // 最后从 iframe 里取一份干净的
-      try {
-        var f = document.createElement('iframe');
-        f.style.display = 'none';
-        (document.body || document.documentElement).appendChild(f);
-        var fv = f.contentWindow[name];
-        f.remove();
-        if (typeof fv === 'function') g[name] = fv;
-      } catch (e) {}
-    }
-    return g;
-  }
-
-  // 把页面上缺失/被遮蔽的全局临时补回 window，供 blob URL 动态 import 的
-  // ORT 胶水模块使用；返回还原表，加载完成后由 restoreWindowGlobals 恢复。
-  function patchWindowGlobals(safeGlobals) {
-    var patched = {};
-    for (var name in safeGlobals) {
-      var v = safeGlobals[name];
-      if (!v) continue;
-      var present = false;
-      try { present = typeof window[name] === 'function'; } catch (e) {}
-      if (!present) {
-        try { window[name] = v; patched[name] = true; } catch (e) {}
-      }
-    }
-    return patched;
-  }
-
-  // 还原不跟随 loadOrt 的 finally：会话创建（乃至首次推理回调）仍需要这些全局。
-  // 延迟到所有 loadOrt 使用方结束（会话缓存命中或全部策略失败）后执行。
-  function restoreWindowGlobals(patched) {
-    for (var name in patched) {
-      try { delete window[name]; } catch (e) {}
-    }
-  }
-
-  function restoreWindowGlobalsLater(patched) {
-    // 会话成功后下一轮宏任务还原；失败也还原（由 getSession 的错误路径覆盖）。
-    setTimeout(function () { restoreWindowGlobals(patched); }, 30000);
   }
 
   // 探测当前 Map 是否守规矩：get 找不到键应返回 undefined。
@@ -497,45 +364,6 @@
     return SafeMap;
   }
 
-  // 用 script 标签求值，并读回它声明的 ort 变量。
-  // 同源 iframe = 干净 realm：页面沙箱代理包不到它的全局。
-  // ORT 求值、wasm 加载、会话创建、推理全部在 iframe 内完成，
-  // 主页面只把图片像素数组传过去、把文本结果拿回来。
-  function createCleanRealm() {
-    return new Promise(function (resolve, reject) {
-      var f = document.createElement('iframe');
-      f.style.display = 'none';
-      f.src = 'about:blank';
-      f.addEventListener('load', function () {
-        try {
-          var iw = f.contentWindow;
-          iw.__caBase = location.origin;
-          var realm = { win: iw };
-          realm.evalOrt = function (code) {
-            return iw.eval('(function(){' + code + ';return typeof ort!=="undefined"?ort:undefined;})()');
-          };
-          realm.createSession = function (mjsArr, wasmArr, modelArr, useBinary) {
-            iw.__in = { mjs: mjsArr, wasm: wasmArr, model: modelArr, useBinary: useBinary };
-            return iw.eval('(async function(){ var inn = window.__in; var ort = window.__caOrt; ort.env.wasm.numThreads = 1; ort.env.wasm.simd = true; ort.env.logLevel = "error"; if (inn.useBinary) { ort.env.wasm.wasmBinary = new Uint8Array(inn.wasm); ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})) }; } else { ort.env.wasm.wasmPaths = { mjs: URL.createObjectURL(new Blob([inn.mjs], {type:"text/javascript"})), wasm: URL.createObjectURL(new Blob([inn.wasm], {type:"application/wasm"})) }; } var model = new Uint8Array(inn.model); var session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], graphOptimizationLevel: "all" }); window.__caSession = session; return { inputNames: session.inputNames }; })()'); }; realm.run = function (pixels, width, height, charset) { iw.__caPixels = pixels; iw.__caH = height; iw.__caW = width; iw.__caCharset = charset; return iw.eval('(async function(){ var ort = window.__caOrt; var session = window.__caSession; var data = new Float32Array(window.__caPixels); var dims = [1, 1, window.__caH, window.__caW]; var tensor = new ort.Tensor("float32", data, dims); var feeds = {}; feeds[session.inputNames[0]] = tensor; var res = await session.run(feeds); var d = res[Object.keys(res)[0]]; var charset = window.__caCharset; var T = d.dims[0], C = d.dims[d.dims.length - 1]; var text = ""; var prev = -1; for (var t = 0; t < T; t++) { var b = t * C, best = 0, bv = -Infinity; for (var c = 0; c < C; c++) { var v = d.data[b + c]; if (v > bv) { bv = v; best = c; } } if (best !== 0 && best !== prev) text += charset[best] || ""; prev = best; } return text; })()');
-          };
-          resolve(realm);
-        } catch (e) { reject(e); }
-      });
-      (document.body || document.documentElement).appendChild(f);
-    });
-  }
-
-  function injectScriptSync(code) {
-    var holder = '__caOrtHolder' + Date.now();
-    var s = document.createElement('script');
-    s.textContent = code + '\n;window["' + holder + '"] = typeof ort !== "undefined" ? ort : undefined;';
-    (document.head || document.documentElement).appendChild(s);
-    s.remove();
-    var lib = window[holder];
-    try { delete window[holder]; } catch (e) {}
-    return lib;
-  }
-
   function wasmBlobUrl(buf, type) {
     var blob = new Blob([buf], { type: type || 'application/wasm' });
     return URL.createObjectURL(blob);
@@ -554,15 +382,6 @@
         mjs: wasmBlobUrl(mjsLocal, 'text/javascript'),
         wasm: wasmBlobUrl(wasmLocal)
       };
-    } else if (strategy === 'dataurl') {
-      // blob 被 CSP 挡时，用 data: URL 绕过
-      ort.env.wasm.wasmPaths = {
-        mjs: 'data:text/javascript;base64,' + bufToBase64(mjsLocal),
-        wasm: 'data:application/wasm;base64,' + bufToBase64(wasmLocal)
-      };
-    } else if (strategy === 'mirror') {
-      // 直接指向镜像上的原始文件，让 ORT 自己下载
-      ort.env.wasm.wasmPaths = mirrorsForWasm();
     } else if (strategy === 'binary') {
       ort.env.wasm.wasmBinary = wasmLocal;
       ort.env.wasm.wasmPaths = { mjs: wasmBlobUrl(mjsLocal, 'text/javascript') };
@@ -578,20 +397,12 @@
     });
   }
 
-  function mirrorsForWasm() {
-    var base = MIRRORS[0];
-    return {
-      mjs: base + ASSETS.ortMjs.name,
-      wasm: base + ASSETS.ortWasm.name
-    };
-  }
-
   async function getSession() {
     if (cache.session) return cache.session;
     if (cache.ortLoading) return cache.ortLoading;
     cache.ortLoading = (async function () {
       var ort = ortLib || await loadOrt();
-      var strategies = ['blob', 'binary', 'dataurl', 'mirror'];
+      var strategies = ['blob', 'binary'];
       var failures = [];
       for (var i = 0; i < strategies.length; i++) {
         try {
