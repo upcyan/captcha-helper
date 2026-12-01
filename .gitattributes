@@ -1,0 +1,7 @@
+# 推理资源按字节做 SHA-256 校验（对照 assets/manifest.json）。
+# 一旦 Git 做行尾转换（Windows 默认 core.autocrlf=true），工作区字节就和发布包不一致，
+# 校验必然失败——所有浏览器验收用例都会卡在「资源下载失败（校验失败）」。
+assets/*.js   -text
+assets/*.mjs  -text
+assets/*.wasm -text
+assets/*.onnx -text

@@ -1,6 +1,7 @@
 // 对比浏览器式预处理（双线性缩放 + 灰度）与 Python LANCZOS 的识别差异。
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { PNG } from 'pngjs';
@@ -8,7 +9,8 @@ import { PNG } from 'pngjs';
 const require = createRequire(import.meta.url);
 const ort = require('onnxruntime-web');
 ort.env.wasm.numThreads = 1;
-ort.env.wasm.wasmPaths = path.join(process.cwd(), 'node_modules/onnxruntime-web/dist') + '/';
+// Windows 盘符路径必须转成 file:// URL，否则 ORT 的 ESM 加载器报 protocol 'e:'
+ort.env.wasm.wasmPaths = pathToFileURL(path.join(process.cwd(), 'node_modules/onnxruntime-web/dist') + path.sep).href;
 
 const charset = JSON.parse(fs.readFileSync('assets/charset.json', 'utf8'));
 const model = fs.readFileSync('assets/captcha-ocr-int8.onnx');

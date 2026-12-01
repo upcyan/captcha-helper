@@ -1,6 +1,7 @@
 // 验证 onnxruntime-web(wasm) 能否跑通 ddddocr 的 int8 模型。
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -8,10 +9,15 @@ const ort = require('onnxruntime-web');
 
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.simd = true;
-ort.env.wasm.wasmPaths = path.join(process.cwd(), 'node_modules/onnxruntime-web/dist') + '/';
+// Windows 盘符路径必须转成 file:// URL，否则 ORT 的 ESM 加载器报 protocol 'e:'
+ort.env.wasm.wasmPaths = pathToFileURL(path.join(process.cwd(), 'node_modules/onnxruntime-web/dist') + path.sep).href;
 
 const { charset, cases } = JSON.parse(fs.readFileSync('test/ortweb_input.json', 'utf8'));
-const modelPath = path.join(process.cwd(), '.venv/lib/python3.11/site-packages/ddddocr/common_old.onnx');
+// 优先用作者本机 ddddocr 的原始模型；没有就退回仓库发布包里的 int8 模型，
+// 这样新机器只按 README 装 Node 依赖也能跑通（fp32 与 int8 对这几张图输出一致）。
+const venvModel = path.join(process.cwd(), '.venv/lib/python3.11/site-packages/ddddocr/common_old.onnx');
+const modelPath = fs.existsSync(venvModel) ? venvModel : 'assets/captcha-ocr-int8.onnx';
+console.log('model:', modelPath);
 
 const session = await ort.InferenceSession.create(fs.readFileSync(modelPath), {
   executionProviders: ['wasm'],

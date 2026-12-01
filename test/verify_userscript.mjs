@@ -1,13 +1,15 @@
 // 验证纯前端脚本的核心链路：预置 ort + 模型，确认识别结果与基准一致。
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
 const require = createRequire(import.meta.url);
 const ort = require('onnxruntime-web');
 ort.env.wasm.numThreads = 1;
-ort.env.wasm.wasmPaths = path.join(process.cwd(), 'node_modules/onnxruntime-web/dist') + '/';
+// Windows 盘符路径必须转成 file:// URL，否则 ORT 的 ESM 加载器报 protocol 'e:'
+ort.env.wasm.wasmPaths = pathToFileURL(path.join(process.cwd(), 'node_modules/onnxruntime-web/dist') + path.sep).href;
 
 const SCRIPT = fs.readFileSync('captcha-helper.user.js', 'utf8');
 const charset = JSON.parse(fs.readFileSync('assets/charset.json', 'utf8'));

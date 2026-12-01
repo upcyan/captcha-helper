@@ -23,3 +23,5 @@ test/ortweb_input.json
 Thumbs.db
 .idea/
 .vscode/
+# 工作区记忆（本机）
+.workbuddy/

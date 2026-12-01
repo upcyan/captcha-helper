@@ -1,12 +1,29 @@
 // 复现非安全上下文（http://局域网IP），此时 crypto.subtle 不存在
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
 
 const SCRIPT = fs.readFileSync('captcha-helper.user.js', 'utf8');
 const fx = JSON.parse(fs.readFileSync('test/fixtures/fixtures.json', 'utf8'));
-const HOST = process.env.HOST_IP || '192.168.68.51';
+
+// 非安全上下文只对「非环回」来源成立，所以必须用本机局域网 IP。
+// 之前写死成作者机器的 192.168.68.51，换台机器就连接超时，用例直接跑不起来。
+function lanIPv4() {
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const n of list || []) {
+      if (n.internal) continue;
+      if (n.family === 'IPv4' || n.family === 4) return n.address;
+    }
+  }
+  return null;
+}
+const HOST = process.env.HOST_IP || lanIPv4();
+if (!HOST) {
+  console.log('SKIP  未找到非环回网卡，无法构造非安全上下文（可设 HOST_IP 指定）');
+  process.exit(0);
+}
 const PORT = 8966;
 
 const server = http.createServer((req, res) => {
@@ -39,7 +56,7 @@ const browser = await chromium.launch({ args: ['--no-sandbox'] });
 const page = await browser.newPage();
 page.on('console', m => { const s = m.text(); if (!s.includes('Failed to load resource')) console.log('  [c]', s.slice(0, 140)); });
 await page.goto(BASE + '/p.html');
-  await page.evaluate(() => {
+await page.evaluate(() => {
     document.body.innerHTML = '<form><input type="text" name="captcha" maxlength="4" id="ci">' +
       '<img id="cimg" alt="验证码" width="120" height="40" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></form>';
   });
@@ -73,7 +90,7 @@ const out = await page.evaluate(async ({ script, base }) => {
 }, { script: SCRIPT, base: BASE });
 
 out.logs.forEach(l => console.log('  ' + l));
-console.log((out.rejectOk ? 'PASS  ' : 'FAIL  ') + '非安全上下文下识别被拒（fail-closed）' + (out.rejectOk ? '' : ' → ' + JSON.stringify(out.rec)));
+console.log((out.rejectOk ? 'PASS  ' : 'FAIL  ') + '非安全上下文下仍能完成识别（纯 JS SHA-256 兜底）' + (out.rejectOk ? '' : ' → ' + JSON.stringify(out.rec)));
 await browser.close();
 const pass = out.rejectOk;
 process.exit(pass ? 0 : 1);

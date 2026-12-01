@@ -18,7 +18,7 @@
     },
     {
       "name": "ort-wasm-simd-threaded.mjs",
-      "bytes": 25000,
+      "bytes": 24618,
       "sha256": "b58de73c7b47b86290578489c6b5b16ade5d237cd5f340f0776a219bb833bd04",
       "purpose": "wasm 后端胶水模块，ORT 1.20 必需"
     },
