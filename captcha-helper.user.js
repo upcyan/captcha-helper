@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.2.1
+// @version      3.3.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -36,7 +36,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.2.1';
+  var VERSION = '3.3.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -60,6 +60,7 @@
 
   var DEFAULTS = {
     enabled: true,
+    autoScan: false,          // 开启后页面加载完自动开始识别；默认关，理由见 boot()
     engine: 'local',          // local = 浏览器内推理；server = 自建识别服务
     endpoint: 'http://127.0.0.1:8848/ocr',
     autoSubmit: false,
@@ -1257,6 +1258,26 @@
     } finally { running = false; }
   }
 
+  // 自动识别（默认关闭）：勾选后页面加载完自动开始扫描。
+  // 验证码图经常比 DOM 晚到，所以每 1.2s 扫一轮、最多 12 轮（约 14s），
+  // 没找到就收工，不在页面上常驻定时器。processItem 按图签名去重、
+  // 失败最多重试 2 次，重复扫描不会重复下载或重复识别。
+  var autoScanTimer = null;
+  function autoScanLoop() {
+    if (!cfg.autoScan || !cfg.enabled || autoScanTimer) return;
+    var rounds = 0;
+    var stop = function () {
+      if (autoScanTimer) { clearInterval(autoScanTimer); autoScanTimer = null; }
+    };
+    var tick = function () {
+      if (!cfg.autoScan || !cfg.enabled) { stop(); return; }
+      rounds++;
+      scan().then(function () { if (rounds >= 12) stop(); }, stop);
+    };
+    tick();
+    autoScanTimer = setInterval(tick, 1200);
+  }
+
   // ---------- 面板 ----------
 
   var ui = { root: null, body: null, log: null, pill: null, status: null };
@@ -1312,8 +1333,9 @@
       '  <div id="ca-title"><span>验证码自动识别 <span id="ca-ver">v' + VERSION + '</span></span>' +
       '<span class="ca-btn" id="ca-close">收起</span></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-enabled"> 启用</label>',
-      '    <label><input type="checkbox" id="ca-autosubmit"> 自动提交</label></div>',
-      '  <div class="ca-row"><label><input type="checkbox" id="ca-uppercase"> 转大写</label></div>',
+      '    <label><input type="checkbox" id="ca-autoscan"> 自动识别</label></div>',
+      '  <div class="ca-row"><label><input type="checkbox" id="ca-autosubmit"> 自动提交</label>',
+      '    <label><input type="checkbox" id="ca-uppercase"> 转大写</label></div>',
       '  <div class="ca-row"><label><input type="checkbox" id="ca-hidepill"> 隐藏悬浮条</label>',
       '    <span id="ca-hint" style="color:#999;font-size:11px">用油猴菜单恢复</span></div>',
       '  <div class="ca-row"><label>识别方式</label><select id="ca-engine">',
@@ -1337,6 +1359,7 @@
 
     var $ = function (id) { return root.querySelector('#' + id); };
     $('ca-enabled').checked = cfg.enabled;
+    $('ca-autoscan').checked = cfg.autoScan;
     $('ca-autosubmit').checked = cfg.autoSubmit;
     $('ca-uppercase').checked = cfg.uppercase;
     $('ca-hidepill').checked = cfg.hidePill;
@@ -1350,6 +1373,12 @@
     $('ca-enabled').addEventListener('change', function (e) {
       cfg.enabled = e.target.checked; saveCfg();
       ui.pill.className = cfg.enabled ? '' : 'ca-off';
+    });
+    $('ca-autoscan').addEventListener('change', function (e) {
+      cfg.autoScan = e.target.checked; saveCfg();
+      // 当场生效，不用刷新页面
+      if (cfg.autoScan) autoScanLoop();
+      else log('自动识别已关闭，本页的扫描停止；下次加载页面不再自动识别');
     });
     $('ca-autosubmit').addEventListener('change', function (e) { cfg.autoSubmit = e.target.checked; saveCfg(); });
     $('ca-uppercase').addEventListener('change', function (e) { cfg.uppercase = e.target.checked; saveCfg(); });
@@ -1430,9 +1459,10 @@
         getSession().then(function () { log('模型已就绪并缓存'); }, function (e) { log('模型下载失败：' + e.message, 'error'); });
       });
     }
-    // 不做任何自动扫描：识别只由「立即识别」按钮或油猴菜单触发。
-    // 自动执行会在含验证码的页面上静默下载运行时并创建会话，
-    // 在受限沙箱里已实测把页面拖到无响应。
+    // 自动识别默认关闭：自动执行会在含验证码的页面上静默下载运行时并创建会话，
+    // 在受限沙箱里已实测把页面拖到无响应。要不要承担这个代价交给用户勾选，
+    // 默认配置下依旧零自动执行（test/no_autoheavy.mjs 守护这条）。
+    if (cfg.autoScan) autoScanLoop();
   }
 
   if (typeof window !== 'undefined') {
