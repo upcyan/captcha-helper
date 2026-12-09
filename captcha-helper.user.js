@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.4.2
+// @version      3.4.3
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 // @homepage     https://github.com/upcyan/captcha-helper
@@ -43,7 +43,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.4.2';
+  var VERSION = '3.4.3';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -1086,8 +1086,11 @@
   // 「用户名」「密码」这种 0 分框分不出高下，于是验证码被写进了用户名和密码，
   // 一次就把登录尝试次数耗掉两次。
   var LOOKS_CAPTCHA = /(captcha|verify|verif|vcode|yzm|yanzheng|authcode|seccode|kaptcha|randcode|randomcode|securitycode|imagecode|imgcode|codeimg|safecode|checkcode|验证码)/i;
-  var NOT_CAPTCHA_TOKEN = /^(user|username|login|signin|signup|email|mail|account|nick|nickname|passwd|password|pwd|phone|mobile|tel|search|query|q|keyword|realname)$/i;
-  var NOT_CAPTCHA_SUB = /(username|user_name|userid|user_id|passwd|password|account|nickname|e-?mail)/i;
+  var NOT_CAPTCHA_TOKEN = /^(user|username|login|signin|signup|email|mail|account|nick|nickname|passwd|password|pwd|phone|mobile|tel|search|query|q|keyword|realname|otp|totp|2fa|mfa)$/i;
+  // 两步验证 / 动态码这一类也不是验证码输入框。
+  // 实测踩过的坑：NexusPHP 登录页的「两步验证」框叫 two_step_code 且有 maxlength=6，
+  // 属性分比真正的验证码框（name="code"、无 maxlength）还高，于是验证码写进了两步验证框。
+  var NOT_CAPTCHA_SUB = /(username|user_name|userid|user_id|passwd|password|account|nickname|e-?mail|two_?step|twostep|authenticator|dynamic_?code|google_?auth|二次验证|两步验证)/i;
 
   function inputTokens(el) {
     var out = [];
@@ -1119,6 +1122,22 @@
     if (t === 'password') return false;
     if (looksLikeCredentialField(el)) return false;
     return !isHidden(el);
+  }
+
+  // 取输入框所在表格行的标签文本（如「验证码:」）。非表格布局返回 ''。
+  // 行文本过长说明这一行塞了多个标签，不足以定位，此时也不作为判据。
+  function labelOfRow(el) {
+    var p = el;
+    for (var i = 0; i < 5 && p; i++) {
+      if (p.tagName && p.tagName.toLowerCase() === 'tr') {
+        var txt = '';
+        try { txt = String(p.textContent || ''); } catch (e) { txt = ''; }
+        txt = txt.replace(/\s+/g, '');
+        return (txt.length > 0 && txt.length <= 24) ? txt : '';
+      }
+      p = p.parentElement;
+    }
+    return '';
   }
 
   function isAttached(node) {
@@ -1165,6 +1184,14 @@
     if (dist <= 2) score += 2;
     else if (dist <= 5) score += 1;
     if (dist > 12) score -= 2;
+    // 行标签比属性和距离都可靠：表格登录页把「验证码:」写在输入框左边，
+    // 而「两步验证」行常常紧挨在验证图片上方——距离打平时，只有标签能分出谁是谁。
+    var lab = labelOfRow(input);
+    if (lab) {
+      if (/验证码|captcha/i.test(lab)) score += 6;
+      else if (/两步验证|二次验证|双重验证|动态密码|动态码|动态口令|验证器|谷歌验证|authenticator|otp|2fa|mfa|totp/i.test(lab)) score -= 8;
+      else if (/用户名|密码|邮箱|手机|账号|帐号/i.test(lab)) score -= 6;
+    }
     return score;
   }
 

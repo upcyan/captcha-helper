@@ -27,6 +27,17 @@ const LAYOUTS = {
     '<input type="password" name="password" size="40" id="password">' +
     '<img id="cimg" src="/captcha.php" alt="验证码" width="150" height="45">' +
     '<input type="text" name="captcha" size="6" maxlength="6" id="captcha"></form>',
+
+  // 用户实测的第二个站点：NexusPHP 表格登录页，「两步验证」行紧挨在验证图片上方。
+  // 两步验证框 maxlength=6（6 位动态码），验证码框 name="code" 且没有 maxlength —— 
+  // 光靠属性打分，两步验证框会赢，验证码就被写进了两步验证框。
+  '两步验证行': '<form method="post" action="takelogin.php"><table>' +
+    '<tr><td class="rowhead">用户名:</td><td><input type="text" name="username" id="username"></td></tr>' +
+    '<tr><td class="rowhead">密码:</td><td><input type="password" name="password" id="password"></td></tr>' +
+    '<tr><td class="rowhead">两步验证</td><td><input type="text" name="two_step_code" maxlength="6" id="two_step_code"></td></tr>' +
+    '<tr><td class="rowhead">验证图片:</td><td><img id="cimg" src="/captcha.php" alt="验证码" width="150" height="45"></td></tr>' +
+    '<tr><td class="rowhead">验证码:</td><td><input type="text" name="code" id="code"></td></tr>' +
+    '</table></form>',
 };
 
 let layout = '';
@@ -76,11 +87,15 @@ for (const [label, html] of Object.entries(LAYOUTS)) {
       const f = api.findCaptchas(document);
       return f.length ? (f[0].input ? (f[0].input.name || f[0].input.id) : null) : 'NO_ITEM';
     };
-    const vals = () => ({
-      username: document.getElementById('username').value,
-      password: document.getElementById('password').value,
-      code: (document.getElementById('code') || document.getElementById('captcha')).value,
-    });
+    const vals = () => {
+      const two = document.getElementById('two_step_code');
+      return {
+        username: document.getElementById('username').value,
+        password: document.getElementById('password').value,
+        twoStep: two ? two.value : '',
+        code: (document.getElementById('code') || document.getElementById('captcha')).value,
+      };
+    };
 
     const pairs = [pairName()];
     await api.scan();
@@ -98,6 +113,7 @@ for (const [label, html] of Object.entries(LAYOUTS)) {
   console.log('  [' + label + '] 配对序列=' + JSON.stringify(out.pairs) + ' 值=' + JSON.stringify(out.v));
   check(label + '：用户名没被写进验证码', out.v.username === '', 'username=' + JSON.stringify(out.v.username));
   check(label + '：密码没被写进验证码', out.v.password === '', 'password=' + JSON.stringify(out.v.password));
+  check(label + '：两步验证框没被写进验证码', out.v.twoStep === '', 'twoStep=' + JSON.stringify(out.v.twoStep));
   check(label + '：验证码框已填入', String(captchaVal).toUpperCase() === fx[0].truth, 'code=' + JSON.stringify(captchaVal));
   check(label + '：多轮扫描配对稳定',
     new Set(out.pairs).size === 1 && out.pairs[0] !== 'NO_ITEM',
