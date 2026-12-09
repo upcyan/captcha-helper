@@ -175,6 +175,7 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pill_visibility.mjs  # 悬浮�
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/sandbox_e2e.mjs      # 沙箱隔离下完整识别
 node test/header_hygiene.mjs                                           # 头部元数据卫生
 node test/scriptcat_meta.mjs                                           # ScriptCat 能解析出「脚本主页」
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/input_target.mjs      # 只填验证码框，不碰用户名/密码
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检输出
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/asset_cache.mjs      # 资源缓存：二次打开不再重下 11MB
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/scan_concurrency.mjs # 并发扫描不误报「没找到验证码」
@@ -192,6 +193,7 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/panel_flow.mjs       # 面板�
 - 真实 Chromium 6/6 通过：自动定位、隐藏元素排除、浏览器内推理、结果填入、会话复用、canvas 识别。
 - 悬浮条显隐 8/8 通过：默认显示、隐藏后 DOM 保留可恢复、隐藏不影响识别。
 - 首次识别：资源已在本地缓存时约 2.5 秒（含模型加载）；需要从网络下载资源时实测 32 秒。之后每次约 0.34 秒。
+- 填写目标 8/8 通过：验证码只进验证码框，用户名/密码不被写脏，多轮扫描配对稳定。
 - ScriptCat 元数据 10/10 通过：复刻 ScriptCat 的解析器能从头部取出脚本主页。
 - 资源缓存 10/10 通过：首次下载后落盘，第二、三次重新打开页面零资源下载。
 - 并发扫描 3/3 通过：并发调用 `scan()` 都返回真实结果，不再把「正在识别」误报成「没找到验证码」。
@@ -274,6 +276,22 @@ gh-proxy.com 只有 15–60 KB/s 且常中途卡住（要 12 分钟，必然撞 
 如果升级后仍然每次都下载，看面板「运行诊断」里的 `已缓存资源` 是不是 ✗——那是
 GM 存储写不进去（配额满 / 隐私模式），面板会同时打出「缓存写入失败」。这种情况下的
 保底办法仍是手动下载 `assets/manifest.json` 列出的文件，或改用自建服务模式。
+
+**用户名 / 密码被填成了验证码**（3.4.2 修）：3.4.1 确实有这个 bug，已复现并改掉。
+
+根因是**配对不稳定**。验证码输入框如果叫 `name="code"`（`code` 不在关键词表里，只有
+`checkcode`/`check_code` 这类才算），它的配对分数很低，和用户名、密码这种 0 分框分不出高下。
+而 `inputScore` 里有一句 `if (input.value) score -= 1`——被填过的框掉一分，于是
+**下一轮扫描会改挑另一个框**：第一轮写进用户名，第二轮写进密码，真正的验证码框一直是空的。
+自动识别每 1.2s 扫一轮，几秒内就能把这个页面上的两个框都写坏，正好一次耗掉两次登录机会。
+
+改法三条：
+- 用户名 / 密码 / 邮箱 / 搜索这类字段**直接排除**，不许作为验证码的填写目标（密码框按 `type` 直接排除）；
+- 去掉「已有值就减分」那条惩罚——去重靠 `lastText` 比对，不靠评分；
+- 同一张验证码图**钉住第一次配到的输入框**，之后不再重新配对（页面重渲染导致框被移除时才重配）。
+
+`test/input_target.mjs` 守护这条：`name="code"` 与 `name="captcha"` 两种布局下各扫三轮，
+断言用户名、密码始终为空、验证码框填对、配对全程稳定。
 
 **每次都识别错**：切到自建服务并加 `--mode det` 试；仍是错的说明这类验证码超出模型能力。
 

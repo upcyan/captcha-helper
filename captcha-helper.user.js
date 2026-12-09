@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.4.1
+// @version      3.4.2
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 // @homepage     https://github.com/upcyan/captcha-helper
@@ -43,7 +43,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.4.1';
+  var VERSION = '3.4.2';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -1081,12 +1081,50 @@
     return score;
   }
 
+  // 哪些输入框「明显不是验证码框」，不许被填成验证码。
+  // 实测踩过的坑：验证码框叫 name="code" 时不在关键词表里，配对分数和
+  // 「用户名」「密码」这种 0 分框分不出高下，于是验证码被写进了用户名和密码，
+  // 一次就把登录尝试次数耗掉两次。
+  var LOOKS_CAPTCHA = /(captcha|verify|verif|vcode|yzm|yanzheng|authcode|seccode|kaptcha|randcode|randomcode|securitycode|imagecode|imgcode|codeimg|safecode|checkcode|验证码)/i;
+  var NOT_CAPTCHA_TOKEN = /^(user|username|login|signin|signup|email|mail|account|nick|nickname|passwd|password|pwd|phone|mobile|tel|search|query|q|keyword|realname)$/i;
+  var NOT_CAPTCHA_SUB = /(username|user_name|userid|user_id|passwd|password|account|nickname|e-?mail)/i;
+
+  function inputTokens(el) {
+    var out = [];
+    if (el.id) out.push(el.id);
+    if (el.name) out.push(el.name);
+    if (typeof el.className === 'string') {
+      var cs = el.className.split(/\s+/);
+      for (var i = 0; i < cs.length; i++) if (cs[i]) out.push(cs[i]);
+    }
+    return out;
+  }
+
+  function looksLikeCredentialField(el) {
+    var toks = inputTokens(el);
+    // 名字里带 captcha/code 之类的先按验证码算，别把 user_code 这种误杀
+    for (var i = 0; i < toks.length; i++) if (LOOKS_CAPTCHA.test(toks[i])) return false;
+    for (var j = 0; j < toks.length; j++) {
+      if (NOT_CAPTCHA_TOKEN.test(toks[j]) || NOT_CAPTCHA_SUB.test(toks[j])) return true;
+    }
+    return false;
+  }
+
   function isFillable(el) {
     if (!el || el.tagName.toLowerCase() !== 'input') return false;
     var t = (el.type || 'text').toLowerCase();
     if (['text', 'tel', 'number', 'search', 'password'].indexOf(t) === -1) return false;
     if (el.disabled || el.readOnly) return false;
+    // 密码框永远不是验证码框
+    if (t === 'password') return false;
+    if (looksLikeCredentialField(el)) return false;
     return !isHidden(el);
+  }
+
+  function isAttached(node) {
+    if (!node) return false;
+    if (typeof node.isConnected === 'boolean') return node.isConnected;
+    try { return document.contains(node); } catch (e) { return false; }
   }
 
   function domDistance(a, b) {
@@ -1120,7 +1158,9 @@
     if (ml >= 4 && ml <= 6) score += 2;
     else if (ml >= 3 && ml <= 8) score += 1;
     if (isHidden(input)) score -= 6;
-    if (input.value) score -= 1;
+    // 这里曾经有 `if (input.value) score -= 1`：被填过的框掉分，于是下一轮扫描
+    // 会改挑别的框，同一个验证码就被依次写进用户名、密码。
+    // 配对要稳定，这条惩罚必须去掉（去重靠 state.lastText，不靠评分）。
     var dist = domDistance(media, input);
     if (dist <= 2) score += 2;
     else if (dist <= 5) score += 1;
@@ -1303,11 +1343,15 @@
 
   async function processItem(item) {
     var el = item.media;
-    var input = item.input;
-    var st = state.get(el) || { sig: '', tries: 0, done: false, lastText: '' };
     var sig = sigOf(item);
-    if (st.sig !== sig) { st = { sig: sig, tries: 0, done: false, lastText: st.lastText }; }
-    if (st.done && (!input || input.value === st.lastText)) { state.set(el, st); return; }
+    var st = state.get(el) || { sig: '', tries: 0, done: false, lastText: '', input: null };
+    if (st.sig !== sig) { st = { sig: sig, tries: 0, done: false, lastText: st.lastText, input: null }; }
+    // 配对一旦定下就钉住：每次扫描重新配对会让同一个验证码落到不同的框里。
+    if (!st.input) st.input = item.input;
+    var input = isAttached(st.input) ? st.input : item.input;
+    if (!input) { state.set(el, st); return; }
+    st.input = input;
+    if (st.done && input.value === st.lastText) { state.set(el, st); return; }
     if (st.tries >= 2) { state.set(el, st); return; }
 
     st.tries++;
