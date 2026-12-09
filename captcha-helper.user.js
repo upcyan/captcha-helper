@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.4.3
+// @version      3.4.4
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 // @homepage     https://github.com/upcyan/captcha-helper
@@ -43,7 +43,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.4.3';
+  var VERSION = '3.4.4';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -1113,15 +1113,30 @@
     return false;
   }
 
-  function isFillable(el) {
-    if (!el || el.tagName.toLowerCase() !== 'input') return false;
+  // 不能填的原因。空串表示这个框可以当验证码框。
+  // 单独拆出来是为了让面板能写出「这个候选为什么被排除」，而不是只说结论。
+  function denyReason(el) {
+    if (!el || !el.tagName || el.tagName.toLowerCase() !== 'input') return '非 input';
     var t = (el.type || 'text').toLowerCase();
-    if (['text', 'tel', 'number', 'search', 'password'].indexOf(t) === -1) return false;
-    if (el.disabled || el.readOnly) return false;
-    // 密码框永远不是验证码框
-    if (t === 'password') return false;
-    if (looksLikeCredentialField(el)) return false;
-    return !isHidden(el);
+    if (['text', 'tel', 'number', 'search', 'password'].indexOf(t) === -1) return 'type=' + t;
+    if (el.disabled) return 'disabled';
+    if (el.readOnly) return 'readOnly';
+    if (t === 'password') return '密码框';
+    if (looksLikeCredentialField(el)) return '用户名/密码/两步验证类字段';
+    if (isHidden(el)) return '隐藏';
+    return '';
+  }
+
+  function isFillable(el) { return !denyReason(el); }
+
+  // 候选框的可读名字，写日志用
+  function describeInput(el) {
+    if (!el || !el.tagName) return '?';
+    var s = el.tagName.toLowerCase();
+    if (el.id) s += '#' + el.id;
+    if (el.name) s += '[name=' + el.name + ']';
+    if (el.type && el.type !== 'text') s += '(type=' + el.type + ')';
+    return s;
   }
 
   // 取输入框所在表格行的标签文本（如「验证码:」）。非表格布局返回 ''。
@@ -1169,44 +1184,69 @@
     return p || document.body;
   }
 
-  function inputScore(input, media) {
+  // 打分顺便记下「为什么是这个分」。配对挑错框时，这一串原因比结论有用得多。
+  function explainInputScore(input, media) {
     var score = 0;
+    var why = [];
     var a = attrsOf(input);
-    if (KW.test(a)) score += 4;
+    if (KW.test(a)) { score += 4; why.push('属性含关键词 +4'); }
     var ml = parseInt(input.getAttribute('maxlength') || input.maxLength || '0', 10);
-    if (ml >= 4 && ml <= 6) score += 2;
-    else if (ml >= 3 && ml <= 8) score += 1;
-    if (isHidden(input)) score -= 6;
+    if (ml >= 4 && ml <= 6) { score += 2; why.push('maxlength=' + ml + ' +2'); }
+    else if (ml >= 3 && ml <= 8) { score += 1; why.push('maxlength=' + ml + ' +1'); }
+    if (isHidden(input)) { score -= 6; why.push('隐藏 -6'); }
     // 这里曾经有 `if (input.value) score -= 1`：被填过的框掉分，于是下一轮扫描
     // 会改挑别的框，同一个验证码就被依次写进用户名、密码。
     // 配对要稳定，这条惩罚必须去掉（去重靠 state.lastText，不靠评分）。
     var dist = domDistance(media, input);
-    if (dist <= 2) score += 2;
-    else if (dist <= 5) score += 1;
-    if (dist > 12) score -= 2;
+    if (dist <= 2) { score += 2; why.push('距离' + dist + ' +2'); }
+    else if (dist <= 5) { score += 1; why.push('距离' + dist + ' +1'); }
+    if (dist > 12) { score -= 2; why.push('距离' + dist + ' -2'); }
     // 行标签比属性和距离都可靠：表格登录页把「验证码:」写在输入框左边，
     // 而「两步验证」行常常紧挨在验证图片上方——距离打平时，只有标签能分出谁是谁。
     var lab = labelOfRow(input);
     if (lab) {
-      if (/验证码|captcha/i.test(lab)) score += 6;
-      else if (/两步验证|二次验证|双重验证|动态密码|动态码|动态口令|验证器|谷歌验证|authenticator|otp|2fa|mfa|totp/i.test(lab)) score -= 8;
-      else if (/用户名|密码|邮箱|手机|账号|帐号/i.test(lab)) score -= 6;
+      if (/验证码|captcha/i.test(lab)) { score += 6; why.push('行标签「' + lab + '」+6'); }
+      else if (/两步验证|二次验证|双重验证|动态密码|动态码|动态口令|验证器|谷歌验证|authenticator|otp|2fa|mfa|totp/i.test(lab)) { score -= 8; why.push('行标签「' + lab + '」-8'); }
+      else if (/用户名|密码|邮箱|手机|账号|帐号/i.test(lab)) { score -= 6; why.push('行标签「' + lab + '」-6'); }
+      else { why.push('行标签「' + lab + '」不认识'); }
+    } else {
+      why.push('无行标签');
     }
-    return score;
+    return { score: score, why: why };
   }
 
+  function inputScore(input, media) { return explainInputScore(input, media).score; }
+
+  // 把候选排行写成一行日志
+  function formatRank(rank, limit) {
+    var parts = [];
+    for (var i = 0; i < rank.length && i < (limit || 4); i++) {
+      var r = rank[i];
+      var s = describeInput(r.input) + ' ' + r.score + '分';
+      if (!r.fillable) s += '[不可填：' + r.denied + ']';
+      if (r.why && r.why.length) s += '（' + r.why.join('，') + '）';
+      parts.push(s);
+    }
+    return parts.join(' ｜ ');
+  }
+
+  // 返回 { input, score, rank }。rank 是作用域内所有 input 的打分排行（含不可填的，
+  // 并注明排除原因），配对挑错框时直接看这一串就知道当时为什么这么选。
   function findInputFor(media) {
     var scope = scopeOf(media);
     var cands = scope.querySelectorAll('input');
-    var best = null;
-    var bestScore = -999;
+    var rank = [];
     for (var i = 0; i < cands.length; i++) {
       var c = cands[i];
-      if (!isFillable(c)) continue;
-      var s = inputScore(c, media);
-      if (s > bestScore) { bestScore = s; best = c; }
+      var denied = denyReason(c);
+      var e = explainInputScore(c, media);
+      rank.push({ input: c, score: e.score, why: e.why, fillable: !denied, denied: denied });
     }
-    return best ? { input: best, score: bestScore } : null;
+    rank.sort(function (a, b) { return b.score - a.score; });
+    for (var j = 0; j < rank.length; j++) {
+      if (rank[j].fillable) return { input: rank[j].input, score: rank[j].score, rank: rank };
+    }
+    return { input: null, score: -999, rank: rank };
   }
 
   function findCaptchas(root) {
@@ -1218,11 +1258,11 @@
       var ms = mediaScore(el);
       if (ms < 2) continue;
       var hit = findInputFor(el);
-      var is = hit ? hit.score : -6;
+      var is = hit.input ? hit.score : -6;
       var total = ms + is;
-      if (ms >= 5 && hit) total += 1;
+      if (ms >= 5 && hit.input) total += 1;
       if (total < 5) continue;
-      out.push({ media: el, input: hit ? hit.input : null, score: total });
+      out.push({ media: el, input: hit.input, score: total, rank: hit.rank });
     }
     out.sort(function (a, b) { return b.score - a.score; });
     return out;
@@ -1371,13 +1411,29 @@
   async function processItem(item) {
     var el = item.media;
     var sig = sigOf(item);
-    var st = state.get(el) || { sig: '', tries: 0, done: false, lastText: '', input: null };
-    if (st.sig !== sig) { st = { sig: sig, tries: 0, done: false, lastText: st.lastText, input: null }; }
+    var st = state.get(el) || { sig: '', tries: 0, done: false, lastText: '', input: null, reported: false };
+    if (st.sig !== sig) { st = { sig: sig, tries: 0, done: false, lastText: st.lastText, input: null, reported: false }; }
     // 配对一旦定下就钉住：每次扫描重新配对会让同一个验证码落到不同的框里。
+    if (st.input && !isAttached(st.input)) {
+      log('上次配对的输入框已从页面移除，重新配对', 'warn');
+      st.input = null;
+    }
     if (!st.input) st.input = item.input;
-    var input = isAttached(st.input) ? st.input : item.input;
+    var input = st.input;
     if (!input) { state.set(el, st); return; }
-    st.input = input;
+    // 只在「拿不准」的时候把候选排行写进日志，正常页面不刷屏。
+    // 判据：可填候选并列（分差 ≤1），或者最高分本身就低（<2）。
+    if (!st.reported && item.rank && item.rank.length > 1) {
+      var fillables = [];
+      for (var ri = 0; ri < item.rank.length; ri++) if (item.rank[ri].fillable) fillables.push(item.rank[ri]);
+      if (fillables.length > 1) {
+        var margin = fillables[0].score - fillables[1].score;
+        if (margin <= 1 || fillables[0].score < 2) {
+          st.reported = true;
+          log('配对不明确（' + describeInput(el) + '），候选：' + formatRank(fillables, 4), 'warn');
+        }
+      }
+    }
     if (st.done && input.value === st.lastText) { state.set(el, st); return; }
     if (st.tries >= 2) { state.set(el, st); return; }
 
@@ -1391,7 +1447,7 @@
       st.done = true;
       st.lastText = text;
       var filled = input ? fillInput(input, text) : false;
-      log((filled ? '已填入：' : '识别结果（无输入框）：') + text);
+      log((filled ? '已填入 ' + describeInput(input) + '：' : '识别结果（无输入框）：') + text);
       if (filled && cfg.autoSubmit) setTimeout(function () { submitForm(input); }, 120);
     } catch (e) {
       log('识别失败：' + (e && e.message ? e.message : e), 'error');
@@ -1614,6 +1670,21 @@
     if (typeof crypto === 'undefined' || !crypto.subtle) {
       log('HTTP 非安全上下文：crypto.subtle 不可用，将使用内置 SHA-256 校验下载内容。');
     }
+    // 候选框排行：配对挑错框时，这一段能直接看出当时为什么那么选。
+    // 纯 DOM 计算，不发网络请求、不求值远程代码。
+    try {
+      var found = findCaptchas(document);
+      if (!found.length) {
+        log('候选框排行：页面上没找到验证码图（检查图片是否可见、尺寸是否离谱）');
+      }
+      for (var ci = 0; ci < found.length && ci < 2; ci++) {
+        log('验证码图 #' + (ci + 1) + '：' + describeInput(found[ci].media) + ' 总分 ' + found[ci].score);
+        log('  候选框排行：' + (found[ci].rank && found[ci].rank.length
+          ? formatRank(found[ci].rank, 5) : '（作用域内没有 input）'));
+      }
+    } catch (e) {
+      log('候选框排行计算失败：' + (e && e.message ? e.message : e), 'warn');
+    }
     log('===== 自检结束（只读，未加载任何远程代码）=====');
   }
 
@@ -1652,6 +1723,10 @@
       loadOrt: loadOrt,
       sha256Hex: sha256Hex,
       runDiagnostics: runDiagnostics,
+      findInputFor: findInputFor,
+      explainInputScore: explainInputScore,
+      formatRank: formatRank,
+      describeInput: describeInput,
       cfg: cfg,
       logs: logs,
       ui: ui,

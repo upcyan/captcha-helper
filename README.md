@@ -176,6 +176,7 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/sandbox_e2e.mjs      # 沙箱�
 node test/header_hygiene.mjs                                           # 头部元数据卫生
 node test/scriptcat_meta.mjs                                           # ScriptCat 能解析出「脚本主页」
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/input_target.mjs      # 只填验证码框，不碰用户名/密码
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pair_ranking.mjs      # 候选框排行写进日志/诊断
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检输出
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/asset_cache.mjs      # 资源缓存：二次打开不再重下 11MB
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/scan_concurrency.mjs # 并发扫描不误报「没找到验证码」
@@ -193,7 +194,8 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/panel_flow.mjs       # 面板�
 - 真实 Chromium 6/6 通过：自动定位、隐藏元素排除、浏览器内推理、结果填入、会话复用、canvas 识别。
 - 悬浮条显隐 8/8 通过：默认显示、隐藏后 DOM 保留可恢复、隐藏不影响识别。
 - 首次识别：资源已在本地缓存时约 2.5 秒（含模型加载）；需要从网络下载资源时实测 32 秒。之后每次约 0.34 秒。
-- 填写目标 8/8 通过：验证码只进验证码框，用户名/密码不被写脏，多轮扫描配对稳定。
+- 填写目标 15/15 通过：验证码只进验证码框，用户名/密码/两步验证框不被写脏，多轮扫描配对稳定。
+- 候选框排行 16/16 通过：排行结构、不可填原因、打分理由、模糊告警、诊断输出。
 - ScriptCat 元数据 10/10 通过：复刻 ScriptCat 的解析器能从头部取出脚本主页。
 - 资源缓存 10/10 通过：首次下载后落盘，第二、三次重新打开页面零资源下载。
 - 并发扫描 3/3 通过：并发调用 `scan()` 都返回真实结果，不再把「正在识别」误报成「没找到验证码」。
@@ -315,6 +317,27 @@ GM 存储写不进去（配额满 / 隐私模式），面板会同时打出「�
 `test/input_target.mjs` 守护这两种病灶：`name="code"`、`name="captcha"`、
 **「两步验证」表格行** 三种布局各扫三轮（6 个断言组，15/15 通过），
 断言用户名 / 密码 / 两步验证框始终为空、验证码框填对、配对全程稳定。
+
+**怎么知道脚本为什么把这个验证码填进了那个框**（3.4.4 加）：
+
+以前只能靠猜。3.4.4 起脚本自己把**候选框排行**交出来：
+
+- 点「运行诊断」，会输出页面上每张验证码图对应的候选排行，例如
+
+  ```
+  验证码图 #1：img#cimg 总分 14
+    候选框排行：input#code[name=code] 6分（行标签「验证码:」+6） ｜ input#username -6分[不可填：用户名/密码/两步验证类字段]（行标签「用户名:」-6） ｜ input#two_step_code -6分[不可填：…]（行标签「两步验证」-8）
+  ```
+
+  每一格是 `字段 分数（加分/减分的逐条原因）`，「不可填」后面跟的是被排除的理由。
+- 只有**拿不准**的时候才在日志里写一条 `配对不明确（…），候选：…`：可填候选并列（分差 ≤1）或最高分本身就低（<2）。正常页面不会刷屏。
+- 「已填入」日志改成了 `已填入 input#code[name=code]：A7K2`，直接写明写进了哪个框。
+- 配对过的框如果被页面重渲染移除，会写一条 `上次配对的输入框已从页面移除，重新配对`。
+
+排行的打分口径（`explainInputScore`）：属性含关键词 +4；`maxlength` 4–6 +2 / 3–8 +1；隐藏 −6；
+距离 ≤2 +2 / ≤5 +1 / >12 −2；**行标签**含「验证码」+6、含「两步验证」这类 −8、含「用户名/密码」这类 −6。
+
+`test/pair_ranking.mjs` 守护这条：断言排行结构、不可填原因、理由文本、模糊布局会告警、清晰布局不告警、诊断会输出排行。
 
 **每次都识别错**：切到自建服务并加 `--mode det` 试；仍是错的说明这类验证码超出模型能力。
 
