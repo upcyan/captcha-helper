@@ -56,6 +56,9 @@ http://192.168.1.10/*
 
 日志里出现 `推理运行时未挂载到 window` 也说明是旧版，同样是 2.0.0 的问题，已在 2.1.1 修复。
 
+> 3.4.0 起状态行改成 `下载运行时组件（源 1/4）4.2MB/11.3MB`：多了「源」字和已下载字节数。
+> 长时间停在 `（1/N）` 且字节数不动，说明那个下载源本身慢——见下文【一直卡在下载】。
+
 ### 关于「点击更新没反应」
 
 脚本头部带 `@updateURL`，但指向的是 GitHub 代理地址：
@@ -153,6 +156,9 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pill_visibility.mjs  # 悬浮�
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/sandbox_e2e.mjs      # 沙箱隔离下完整识别
 node test/header_hygiene.mjs                                           # 头部元数据卫生
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检输出
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/asset_cache.mjs      # 资源缓存：二次打开不再重下 11MB
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/scan_concurrency.mjs # 并发扫描不误报「没找到验证码」
+PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/panel_flow.mjs       # 面板端到端：点立即识别 → 填入
 
 # 更新链路自检
 ./check-update.sh
@@ -166,6 +172,9 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检
 - 真实 Chromium 6/6 通过：自动定位、隐藏元素排除、浏览器内推理、结果填入、会话复用、canvas 识别。
 - 悬浮条显隐 8/8 通过：默认显示、隐藏后 DOM 保留可恢复、隐藏不影响识别。
 - 首次识别：资源已在本地缓存时约 2.5 秒（含模型加载）；需要从网络下载资源时实测 32 秒。之后每次约 0.34 秒。
+- 资源缓存 10/10 通过：首次下载后落盘，第二、三次重新打开页面零资源下载。
+- 并发扫描 3/3 通过：并发调用 `scan()` 都返回真实结果，不再把「正在识别」误报成「没找到验证码」。
+- 面板端到端 4/4 通过：勾「自动识别」后点「立即识别」能填入，状态行不停在下载进度上。
 - 识别准确率在自带的「4 位字母数字 + 旋转 + 干扰线」样本上 95%–100% 浮动。
 
 准确率这组数字只说明模型在这类画风上够用，不代表所有站点——真实站点的字体、扭曲、粘连差别很大。
@@ -176,11 +185,26 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检
 
 脚本按以下顺序尝试下载源，全部失败才报错，每个文件都用 SHA-256 校验：
 
-1. gh-proxy.com 代理
+1. gh.ddlc.top 代理
 2. ghproxy.net 代理
-3. GitHub 直连
+3. gh-proxy.com 代理
+4. GitHub 直连
 
-实测：直连在国内经常 45 秒超时，两个代理分别约 2 秒和 8 秒完成，所以代理排前面。
+实测：直连在国内经常 45 秒超时；三个代理的**同一时刻速度差别很大**——按 11MB 的
+wasm 算，gh.ddlc.top 约 220 KB/s（50 秒）、ghproxy.net 约 90 KB/s（2 分钟）、
+gh-proxy.com 只有 15–60 KB/s 且常中途卡住（要 12 分钟，必然撞 180 秒超时）。
+所以按实测吞吐排序，而不是按「代理都差不多」来排。
+
+3.4.0 之前 gh-proxy.com 排第一，11MB 的 wasm 每次都撞超时——这就是面板一直停在
+`下载运行时组件（1/3）` 的直接原因。
+
+### 资源缓存
+
+五个资源（wasm / 胶水 / ORT 入口 / 模型 / 字符集）首次下载后都会写进 GM 存储，
+取用前重新校验 SHA-256（缓存被截断或写坏会被发现并重下）。之前只缓存了模型和字符集，
+运行时三件套（合计约 11.3MB）每次打开页面都要重下。
+
+缓存写不进去时（配额满、隐私模式）面板会打出「缓存写入失败」，而不是静默地反复重下。
 
 ## 八、局限与注意
 
@@ -219,7 +243,16 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检
 
 **面板不出现**：最常见的原因是没改 `@match`——脚本默认不在任何页面运行。其次检查油猴里脚本是否启用、页面是否被浏览器限制注入（扩展商店页、about: 页面）、以及是否误勾了「隐藏悬浮条」（从油猴菜单恢复）。
 
-**一直卡在下载**：三个下载源都被网络挡了。可以先手动下载 `assets/manifest.json` 里列出的文件，或改用自建服务模式。
+**一直卡在下载 / 面板一直显示「下载运行时组件（1/3）」**：3.4.0 已修。两个原因叠加：
+
+- 运行时三件套（wasm 11MB + 胶水 + ORT 入口）从来没被缓存，每打开一次页面就重下一次；
+- 第一个下载源 gh-proxy.com 实测只有 15–60 KB/s，11MB 要十几分钟，必然撞上 180 秒超时。
+
+升级后资源首次下载即落盘、之后离线可用，下载源按实测吞吐排序，下载中显示已下载字节数。
+
+如果升级后仍然每次都下载，看面板「运行诊断」里的 `已缓存资源` 是不是 ✗——那是
+GM 存储写不进去（配额满 / 隐私模式），面板会同时打出「缓存写入失败」。这种情况下的
+保底办法仍是手动下载 `assets/manifest.json` 列出的文件，或改用自建服务模式。
 
 **每次都识别错**：切到自建服务并加 `--mode det` 试；仍是错的说明这类验证码超出模型能力。
 

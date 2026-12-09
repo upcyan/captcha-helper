@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.3.0
+// @version      3.4.0
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
 //
@@ -16,9 +16,8 @@
 // @connect      github.com
 // @connect      objects.githubusercontent.com
 // @connect      release-assets.githubusercontent.com
-// @connect      gcore.jsdelivr.net
-// @connect      fastly.jsdelivr.net
-// @connect      registry.npmmirror.com
+// @connect      gh.ddlc.top
+// @connect      ghproxy.net
 // @connect      gh-proxy.com
 // @connect      127.0.0.1
 // @connect      localhost
@@ -36,7 +35,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.3.0';
+  var VERSION = '3.4.0';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 
@@ -51,10 +50,17 @@
     charset: { name: 'charset.json', sha256: '342d871c34fd467420cd39b58a4624b505da53114e77a69b43b48b8a3ee1b24d' }
   };
 
-  // 实测 GitHub 直连在国内常常超时，代理反而更快，所以代理排前面。
+  // 镜像按实测吞吐从快到慢排（国内网络，以 11MB 的 wasm 为准）：
+  //   gh.ddlc.top  ≈ 220 KB/s，11MB 约 50 秒
+  //   ghproxy.net  ≈ 90 KB/s，11MB 约 2 分钟
+  //   gh-proxy.com ≈ 15–60 KB/s 且常中途超时（11MB 要 12 分钟，必然撞超时）
+  //   github.com   直连，境外网络才快，放最后兜底
+  // 代理域名时不时就会失效，所以保留多份；但每个文件都要过 SHA-256，
+  // 换到哪个源都不影响内容正确性。
   var MIRRORS = [
-    'https://gh-proxy.com/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
+    'https://gh.ddlc.top/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
     'https://ghproxy.net/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
+    'https://gh-proxy.com/https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/',
     'https://github.com/' + REPO + '/releases/download/' + ASSET_TAG + '/'
   ];
 
@@ -78,9 +84,18 @@
     try { var v = localStorage.getItem(k); return v === null ? d : v; } catch (e) {}
     return d;
   }
+  var cacheWriteWarned = false;
+  // 返回是否写成功。缓存写不进去（配额满、隐私模式）时，
+  // 每次打开页面都要重新下载十几兆资源——必须让用户知道原因。
   function gmSet(k, v) {
-    try { if (typeof GM_setValue === 'function') { GM_setValue(k, v); return; } } catch (e) {}
-    try { localStorage.setItem(k, v); } catch (e) {}
+    try { if (typeof GM_setValue === 'function') { GM_setValue(k, v); return true; } } catch (e) {}
+    try { localStorage.setItem(k, v); return true; } catch (e) {
+      if (!cacheWriteWarned) {
+        cacheWriteWarned = true;
+        log('缓存写入失败（' + String((e && e.name) || e) + '）：下次打开页面会重新下载资源', 'warn');
+      }
+      return false;
+    }
   }
 
   var cfg = (function () {
@@ -101,11 +116,14 @@
     try { console.log('[验证码助手] ' + line.msg); } catch (e) {}
     renderLog();
   }
-  function progress(msg) { if (ui.status) ui.status.textContent = msg; }
+  function progress(msg) { if (ui && ui.status) ui.status.textContent = msg; }
+  function fmtMB(n) { return (Math.max(0, n) / 1048576).toFixed(1) + 'MB'; }
 
   // ---------- 资源下载与缓存 ----------
 
-  function fetchBinary(url, timeoutMs) {
+  // onProgress(doneBytes, totalBytes)：给状态行显示真实进度。
+  // 11MB 的 wasm 在慢速镜像上要几分钟，只显示「（1/3）」会让人以为卡死了。
+  function fetchBinary(url, timeoutMs, onProgress) {
     return new Promise(function (resolve, reject) {
       var settled = false;
       function done(fn, v) { if (!settled) { settled = true; fn(v); } }
@@ -114,6 +132,9 @@
         if (typeof GM_xmlhttpRequest === 'function') {
           GM_xmlhttpRequest({
             method: 'GET', url: url, responseType: 'arraybuffer', timeout: timeoutMs || 120000,
+            onprogress: function (r) {
+              if (onProgress && r && r.lengthComputable) onProgress(r.loaded, r.total);
+            },
             onload: function (r) {
               clearTimeout(timer);
               if (r.status >= 200 && r.status < 300 && r.response) done(resolve, r.response);
@@ -126,6 +147,26 @@
         }
         fetch(url).then(function (r) {
           if (!r.ok) throw new Error('HTTP ' + r.status);
+          // 有流就读流，能报进度；没有就退回 arrayBuffer。
+          if (onProgress && r.body && typeof r.body.getReader === 'function') {
+            var total = Number(r.headers.get('content-length')) || 0;
+            var reader = r.body.getReader();
+            var chunks = [], received = 0;
+            var pump = function () {
+              return reader.read().then(function (res) {
+                if (res.done) {
+                  var out = new Uint8Array(received), off = 0;
+                  for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+                  return out.buffer;
+                }
+                chunks.push(res.value);
+                received += res.value.length;
+                onProgress(received, total);
+                return pump();
+              });
+            };
+            return pump();
+          }
           return r.arrayBuffer();
         }).then(function (b) { clearTimeout(timer); done(resolve, b); },
                 function (e) { clearTimeout(timer); done(reject, e); });
@@ -218,11 +259,16 @@
   async function downloadAsset(key, label) {
     var asset = ASSETS[key];
     var lastErr = null;
+    var name = label || asset.name;
     for (var i = 0; i < MIRRORS.length; i++) {
       var url = MIRRORS[i] + asset.name;
       try {
-        progress('下载' + (label || asset.name) + '（' + (i + 1) + '/' + MIRRORS.length + '）…');
-        var buf = await fetchBinary(url, asset.name.endsWith('.wasm') ? 180000 : 240000);
+        progress('下载' + name + '（源 ' + (i + 1) + '/' + MIRRORS.length + '）…');
+        var buf = await fetchBinary(url, asset.name.endsWith('.wasm') ? 180000 : 240000,
+          function (done, total) {
+            progress('下载' + name + '（源 ' + (i + 1) + '/' + MIRRORS.length + '）' +
+              (total ? ' ' + fmtMB(done) + '/' + fmtMB(total) : ' ' + fmtMB(done)));
+          });
         var hex = await sha256Hex(buf);
         // fail-closed：校验不了（如 HTTP 页面下 crypto.subtle 缺失）就拒绝，
         // 下载内容会被 new Function 执行，不能没有完整性保证。
@@ -234,7 +280,35 @@
     throw new Error('资源下载失败：' + asset.name + '（' + (lastErr && lastErr.message) + '）');
   }
 
-  var cache = { charset: null, session: null, ortLoading: null, modelBuf: null };
+  var cache = { charset: null, session: null, ortLoading: null, modelBuf: null, assets: {} };
+
+  // 资源缓存：每个文件第一次下载后按 SHA-256 校验并落盘，之后离线可用。
+  // 原来只有字符集和模型进了缓存，运行时组件（wasm 11MB + 胶水 + ORT 入口）
+  // 每次页面加载都要重新下载——这正是面板一直停在「下载运行时组件（1/3）」的原因。
+  // 存的是 base64 文本，和已有的模型缓存格式一致。
+  function cachedAssetKey(key) { return MODEL_CACHE_KEY + '_asset_' + key; }
+
+  async function getAssetBuffer(key, label) {
+    if (cache.assets[key]) return cache.assets[key];
+    var raw = gmGet(cachedAssetKey(key), '');
+    if (raw) {
+      try {
+        var buf = base64ToBuf(raw);
+        // 缓存也可能被截断或写坏，取用前再校验一次，不信任缓存。
+        var hex = await sha256Hex(buf);
+        if (hex === ASSETS[key].sha256) {
+          cache.assets[key] = buf;
+          progress((label || ASSETS[key].name) + ' 已缓存（' + fmtMB(buf.byteLength) + '）');
+          return buf;
+        }
+      } catch (e) {}
+      gmSet(cachedAssetKey(key), '');
+    }
+    var downloaded = await downloadAsset(key, label);
+    cache.assets[key] = downloaded;
+    try { gmSet(cachedAssetKey(key), bufToBase64(downloaded)); } catch (e) {}
+    return downloaded;
+  }
 
   async function getCharset() {
     if (cache.charset) return cache.charset;
@@ -416,8 +490,8 @@
   }
 
   async function loadOrtInWorker() {
-    var mjs = toLocalBuffer(await downloadAsset('ortMjs', '运行时胶水'));
-    var wasm = toLocalBuffer(await downloadAsset('ortWasm', '运行时组件'));
+    var mjs = toLocalBuffer(await getAssetBuffer('ortMjs', '运行时胶水'));
+    var wasm = toLocalBuffer(await getAssetBuffer('ortWasm', '运行时组件'));
     var model = toLocalBuffer(await getModelBuffer());
     var charset = await getCharset();
     ortWorker = await createWorkerRealm(ortCode, mjs, wasm, model, charset);
@@ -437,7 +511,7 @@
 
   async function loadOrt() {
     if (ortLib) return ortLib;
-    var jsBuf = await downloadAsset('ortJs', '推理运行时');
+    var jsBuf = await getAssetBuffer('ortJs', '推理运行时');
     ortCode = new TextDecoder('utf-8').decode(jsBuf);
 
     // 当前作用域的 BigInt 不是原生实现时（油猴沙箱、页面被安全软件注入 polyfill），
@@ -759,8 +833,8 @@
   // 依次试多组加载配置，把每一步的真实错误都记下来——
   // 不同油猴环境对 blob / 动态 import / 多线程的支持差别很大，靠单一路径必翻车。
   async function createSessionWith(ort, strategy) {
-    var mjsBuf = await downloadAsset('ortMjs', '运行时胶水');
-    var wasmBuf = await downloadAsset('ortWasm', '运行时组件');
+    var mjsBuf = await getAssetBuffer('ortMjs', '运行时胶水');
+    var wasmBuf = await getAssetBuffer('ortWasm', '运行时组件');
     var mjsLocal = toLocalBuffer(mjsBuf);
     var wasmLocal = toLocalBuffer(wasmBuf);
 
@@ -803,8 +877,8 @@
 
   // 在 iframe 干净 realm 里建会话：三个二进制都传过去，wasm 走 wasmBinary 避免再发请求。
   async function createSessionInRealm() {
-    var mjs = toLocalBuffer(await downloadAsset('ortMjs', '运行时胶水'));
-    var wasm = toLocalBuffer(await downloadAsset('ortWasm', '运行时组件'));
+    var mjs = toLocalBuffer(await getAssetBuffer('ortMjs', '运行时胶水'));
+    var wasm = toLocalBuffer(await getAssetBuffer('ortWasm', '运行时组件'));
     var model = toLocalBuffer(await getModelBuffer());
     var info = await ortRealm.createSession(mjs, wasm, model, true);
     log('运行时加载成功（方式：iframe 干净环境）');
@@ -1246,16 +1320,23 @@
     state.set(el, st);
   }
 
-  var running = false;
-  async function scan() {
-    if (!cfg.enabled || running) return 0;
-    running = true;
-    try {
+  // 正在进行的扫描（Promise）。并发调用复用同一个：
+  // 原来第二次调用直接返回 0，面板就会把「正在识别」误报成「没找到验证码」。
+  // 自动识别开着时（每 1.2s 一轮）用户再点「立即识别」必然踩到。
+  var running = null;
+  function scan() {
+    if (!cfg.enabled) return Promise.resolve(0);
+    if (running) return running;
+    var p = (async function () {
       var items = findCaptchas(document).slice(0, 2);
       if (!items.length) return 0;
       for (var i = 0; i < items.length; i++) await processItem(items[i]);
       return items.length;
-    } finally { running = false; }
+    })();
+    running = p;
+    var clear = function () { if (running === p) running = null; };
+    p.then(clear, clear);
+    return p;
   }
 
   // 自动识别（默认关闭）：勾选后页面加载完自动开始扫描。
@@ -1289,7 +1370,7 @@
   }
 
   function renderLog() {
-    if (!ui.log) return;
+    if (!ui || !ui.log) return;
     ui.log.innerHTML = '';
     for (var i = logs.length - 1; i >= 0; i--) {
       var d = document.createElement('div');
@@ -1393,7 +1474,11 @@
     });
     $('ca-endpoint').addEventListener('change', function (e) { cfg.endpoint = e.target.value.trim(); saveCfg(); });
     $('ca-scan').addEventListener('click', function () {
-      scan().then(function (n) { if (!n) log('没找到验证码', 'warn'); });
+      if (!cfg.enabled) { log('已停用：请先勾选「启用」', 'warn'); return; }
+      scan().then(function (n) {
+        if (n) progress('已处理 ' + n + ' 个验证码');
+        else log('没找到验证码：页面上没有可识别的验证码图', 'warn');
+      });
     });
     $('ca-diag').addEventListener('click', function () { runDiagnostics(); });
     applyPillVisibility();
@@ -1438,6 +1523,13 @@
 
     var cachedModel = gmGet(MODEL_CACHE_KEY + '_model', '');
     log('已缓存模型：' + (cachedModel ? '是（' + Math.round(cachedModel.length * 3 / 4 / 1048576) + ' MB）' : '否'));
+    // 运行时组件的缓存状态：没缓存的话，每次打开页面都要重下 11MB。
+    var cachedAssets = [];
+    for (var ak in ASSETS) {
+      var cv = gmGet(MODEL_CACHE_KEY + '_asset_' + ak, '');
+      cachedAssets.push(ak + (cv ? '✓' : '✗'));
+    }
+    log('已缓存资源：' + cachedAssets.join(' '));
     log('识别方式：' + (cfg.engine === 'server' ? '自建服务 ' + cfg.endpoint : '浏览器内推理'));
 
     if (typeof crypto === 'undefined' || !crypto.subtle) {
