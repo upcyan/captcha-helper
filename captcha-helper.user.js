@@ -1,9 +1,17 @@
 // ==UserScript==
 // @name         验证码自动识别与补全
 // @namespace    local.captcha.assist
-// @version      3.4.0
+// @version      3.4.1
 // @description  自动发现页面验证码并在浏览器内完成识别与填写；默认不在任何页面运行，需自行添加站点
 // @author       local
+// @homepage     https://github.com/upcyan/captcha-helper
+// @homepageURL  https://github.com/upcyan/captcha-helper
+// @website      https://github.com/upcyan/captcha-helper
+// @source       https://github.com/upcyan/captcha-helper
+// @supportURL   https://github.com/upcyan/captcha-helper/issues
+//
+// 主页相关三写（homepage / homepageURL / website）是故意的：
+// 不同管理器认的键不一样，ScriptCat 三个都认，Tampermonkey 优先 homepageURL。
 //
 // 本脚本不预设生效范围，安装后请手动添加匹配规则（见 README「指定启用站点」）。
 // 头部刻意不放注释掉的示例：脚本管理器会把注释里的元数据字样也解析成真实规则，
@@ -35,7 +43,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '3.4.0';
+  var VERSION = '3.4.1';
   var CFG_KEY = 'captcha_assist_cfg_v2';
   var MODEL_CACHE_KEY = 'captcha_assist_model_v1';
 

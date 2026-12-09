@@ -21,7 +21,8 @@ check('头部完全不出现 match/include/exclude 字样', anyMention.length ==
 // 3) 出现过的 @ 词必须都是合法的元数据键
 const VALID = new Set(['name', 'namespace', 'version', 'description', 'author', 'grant',
   'connect', 'run-at', 'noframes', 'updateURL', 'downloadURL', 'match', 'include', 'exclude',
-  'icon', 'license', 'supportURL', 'homepageURL']);
+  'icon', 'iconURL', 'defaulticon', 'icon64', 'icon64URL', 'license',
+  'supportURL', 'homepage', 'homepageURL', 'website', 'source', 'contributionURL']);
 const keys = [...header.matchAll(/@([a-zA-Z-]+)/g)].map(m => m[1]);
 const invalid = keys.filter(k => !VALID.has(k));
 check('元数据键均合法', invalid.length === 0, JSON.stringify(invalid));
@@ -30,7 +31,22 @@ check('元数据键均合法', invalid.length === 0, JSON.stringify(invalid));
 check('存在 @updateURL', /^\/\/\s*@updateURL\s+https?:\/\//m.test(header), '缺失');
 check('存在 @downloadURL', /^\/\/\s*@downloadURL\s+https?:\/\//m.test(header), '缺失');
 
-// 5) 版本号必须与 README 提及一致（避免忘记升版）
+// 5) 脚本主页元数据：ScriptCat 的「脚本主页」取 homepage/homepageURL/website
+//    （见 docs.scriptcat.org/docs/dev/meta）。三个键写全是为了兼顾不同管理器。
+const homepageKeys = ['homepage', 'homepageURL', 'website'];
+const missingHomepage = homepageKeys.filter(function (k) {
+  return !new RegExp('^//[ \\t]*@' + k + '[ \\t]+https?://', 'm').test(header);
+});
+check('声明了脚本主页元数据（homepage/homepageURL/website）',
+  missingHomepage.length === 0, '缺失: ' + JSON.stringify(missingHomepage));
+
+check('声明了 @supportURL（bug 反馈页）',
+  /^\/\/[ \t]*@supportURL[ \t]+https?:\/\//m.test(header), '缺失');
+
+check('声明了 @source（脚本源码页）',
+  /^\/\/[ \t]*@source[ \t]+https?:\/\//m.test(header), '缺失');
+
+// 6) 版本号必须与 README 提及一致（避免忘记升版）
 const ver = (header.match(/@version\s+(\S+)/) || [])[1];
 const readme = fs.readFileSync('README.md', 'utf8');
 check('版本号形如 x.y.z', /^\d+\.\d+\.\d+$/.test(ver || ''), String(ver));

@@ -20,10 +20,29 @@
 
 ## 一、安装脚本
 
-1. 浏览器装 Tampermonkey（或 Violentmonkey）。
+1. 浏览器装 Tampermonkey / Violentmonkey / **ScriptCat（脚本猫）** 任一。
 2. 新建脚本，把 `captcha-helper.user.js` 全文粘进去。
 3. **改脚本头部的 `@match`，指定要启用的站点**（见下节）——不改的话脚本不会在任何页面运行。
 4. 打开目标页面，右下角出现「验证码助手」即为加载成功。
+
+### 脚本管理器里的「脚本主页」（3.4.1 加）
+
+头部声明了主页类元数据，装好后在管理器的脚本详情里能直接点进仓库：
+
+```
+// @homepage     https://github.com/upcyan/captcha-helper
+// @homepageURL  https://github.com/upcyan/captcha-helper
+// @website      https://github.com/upcyan/captcha-helper
+// @source       https://github.com/upcyan/captcha-helper
+// @supportURL   https://github.com/upcyan/captcha-helper/issues
+```
+
+三个主页键是故意写全的：ScriptCat 的「脚本主页」认 `homepage` / `homepageURL` / `website`
+任意一个（见 [ScriptCat 元数据文档](https://docs.scriptcat.org/docs/dev/meta/)），
+Tampermonkey 优先 `homepageURL`，Greasemonkey 时代的脚本只认 `website`。
+`@supportURL` 是 bug 反馈页，`@source` 是源码页。
+
+`test/scriptcat_meta.mjs` 直接复刻 ScriptCat 的解析器跑这条头部，改动元数据会被它挡住。
 
 ### 指定启用站点
 
@@ -155,6 +174,7 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/browser_csp.mjs   # 沙箱隔�
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/pill_visibility.mjs  # 悬浮条显隐与 @match 停用
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/sandbox_e2e.mjs      # 沙箱隔离下完整识别
 node test/header_hygiene.mjs                                           # 头部元数据卫生
+node test/scriptcat_meta.mjs                                           # ScriptCat 能解析出「脚本主页」
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/diagnostics.mjs       # 自检输出
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/asset_cache.mjs      # 资源缓存：二次打开不再重下 11MB
 PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/scan_concurrency.mjs # 并发扫描不误报「没找到验证码」
@@ -172,6 +192,7 @@ PLAYWRIGHT_BROWSERS_PATH=./.pw-browsers node test/panel_flow.mjs       # 面板�
 - 真实 Chromium 6/6 通过：自动定位、隐藏元素排除、浏览器内推理、结果填入、会话复用、canvas 识别。
 - 悬浮条显隐 8/8 通过：默认显示、隐藏后 DOM 保留可恢复、隐藏不影响识别。
 - 首次识别：资源已在本地缓存时约 2.5 秒（含模型加载）；需要从网络下载资源时实测 32 秒。之后每次约 0.34 秒。
+- ScriptCat 元数据 10/10 通过：复刻 ScriptCat 的解析器能从头部取出脚本主页。
 - 资源缓存 10/10 通过：首次下载后落盘，第二、三次重新打开页面零资源下载。
 - 并发扫描 3/3 通过：并发调用 `scan()` 都返回真实结果，不再把「正在识别」误报成「没找到验证码」。
 - 面板端到端 4/4 通过：勾「自动识别」后点「立即识别」能填入，状态行不停在下载进度上。
